@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <title>网页分享助手 - 设置</title>
+  <style>
+    /* 设计系统令牌：与 popup.html /root 同源同值，保证设置页与插件主界面视觉一致（品牌奶绿 + 圆角矩阵） */
+    :root {
+      color-scheme: light dark; /* 跟随系统深色模式（2026-09-25 现代化改版） */
+      /* —— 现代化设计系统令牌（参考 ref/web-share-modern-source.html）——
+         高阶松针翡翠绿（白昼深邃利落、夜间翡翠通透）+ 暖调 ivory/obsidian 底色 */
+      --brand-1: light-dark(#eaf5ee, #1e3427);      /* 品牌浅底（选中态/问题底） */
+      --brand-2: light-dark(#d5ebd9, #284433);      /* 次浅 */
+      --brand-5: light-dark(#176b4b, #6bc797);      /* 主操作色（白昼森林绿 / 暗夜翡翠） */
+      --brand-6: light-dark(#135a3f, #7cd3a5);      /* hover */
+      --brand-7: light-dark(#176b4b, #6bc797);      /* active / 字段强调 / 图标点缀 */
+      --brand-ink: light-dark(#ffffff, #10281b);    /* 主按钮文字 */
+      --brand-ink-soft: light-dark(#176b4b, #6bc797); /* 品牌浅底上的文字 */
+
+      /* 中性表面与文本 */
+      --bg: light-dark(#ffffff, #161a18);           /* 页面背景（纯白 / 黑曜石） */
+      --surface: light-dark(#ffffff, #1e2421);      /* 卡片/表面 */
+      --surface-2: light-dark(#f4f6f4, #272e2a);    /* 次级表面（hover / 标签） */
+      --surface-3: light-dark(#e5e9e6, #364039);    /* 悬停更深底 */
+      --text-1: light-dark(#1c211e, #edf3ef);       /* 主文本（森林黑炭） */
+      --text-2: light-dark(#4a544d, #b2bcb5);       /* 次级文本 */
+      --text-3: light-dark(#747d77, #7d8880);       /* 辅助文本/图标 */
+      --border: light-dark(#e5e9e6, #2d3630);       /* 极细分隔线 */
+      --border-strong: light-dark(#d1d8d3, #3d4941);
+
+      /* 状态色（Toast / 失败详情盒） */
+      --ok-bg: light-dark(#eaf5ee, #1e3427);
+      --ok-fg: light-dark(#176b4b, #6bc797);
+      --err-bg: light-dark(#fdf2f2, #382022);
+      --err-fg: light-dark(#c53030, #f58989);
+      --err-line: light-dark(#fed7d7, #5a2e32);
+      --warn-bg: light-dark(#fef9ee, #36291a);
+      --warn-fg: light-dark(#b7791f, #ecc94b);
+
+      --radius-btn: 8px;
+      --radius-card: 10px;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 520px; margin: 0 auto; padding: 24px 16px; background: var(--bg); color: var(--text-1); }
+    h1 { font-size: 20px; margin-bottom: 16px; color: var(--text-1); }
+    /* frame 现代化（2026-09-25）：放弃圆角白卡堆叠，改扁平分区 + 细分隔线（与面板同语言） */
+    .section { background: transparent; padding: 18px 0; }
+    .section + .section { border-top: 1px solid var(--border); }
+    .section-title { font-size: 14px; font-weight: 600; color: var(--text-1); margin-bottom: 10px; }
+    .section-desc { font-size: 12px; color: var(--text-2); margin-bottom: 6px; }
+    .hint { font-size: 11px; color: var(--text-3); margin: 2px 0 8px; }
+    label { display: block; font-size: 12px; color: var(--text-2); margin: 8px 0 4px; }
+    /* 文本类控件统一成一套规格（边框/圆角/内边距/字号/行高/焦点环）。
+       注意 `input[type=text]` 匹配不到字段编辑器里由 el() 建出来的 `<input>`——它没有 type 属性节点
+       （CSS 属性选择器匹配属性本身，不看 UA 默认值），于是那个输入框落到 UA 默认样式：
+       2px inset 深灰边框 / 直角 / 零内边距 / 13.333px 字号，和旁边 1px 浅灰圆角的下拉框并排像两种控件。
+       故选择器补 `input:not([type])` 兜底，JS 侧同时显式设 type="text"（两侧都堵）。 */
+    input[type=text], input[type=password], input:not([type]), select, textarea {
+      width: 100%; padding: 9px 10px; border: 1px solid var(--border); border-radius: var(--radius-btn);
+      font-size: 13px; line-height: 1.4; font-family: inherit; color: var(--text-1);
+      background-color: var(--surface); transition: border-color .2s, box-shadow .2s;
+    }
+    input[type=text]:hover, input[type=password]:hover, input:not([type]):hover, select:hover, textarea:hover { border-color: var(--border-strong); }
+    input[type=text]:focus, input[type=password]:focus, input:not([type]):focus, select:focus, textarea:focus {
+      outline: none; border-color: var(--brand-7); box-shadow: 0 0 0 3px rgba(151,185,129,.18);
+    }
+    /* 下拉框自绘箭头：即便与 input 共用同一套边框圆角，原生外观仍会带系统箭头与另一套行高 */
+    select {
+      appearance: none; -webkit-appearance: none;
+      padding-right: 30px;
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2386909c' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
+      background-repeat: no-repeat; background-position: right 10px center;
+    }
+    input[type=checkbox] { accent-color: var(--brand-7); width: 15px; height: 15px; flex: none; margin: 0; cursor: pointer; }
+
+    /* 按钮统一圆角 + 角色化配色（不再全局蓝紫渐变；无 emoji） */
+    button { width: 100%; padding: 10px; margin-top: 10px; border: 1px solid transparent; border-radius: var(--radius-btn); cursor: pointer; font-size: 14px; font-family: inherit; transition: background .2s, color .2s, border-color .2s; }
+    button.btn-primary { background: var(--brand-5); color: var(--brand-ink); font-weight: 600; }
+    button.btn-primary:hover { background: var(--brand-6); }
+    button.btn-primary:active { background: var(--brand-7); }
+    /* 次级按钮 = 幽灵（无灰底）+ 细描边，hover 浮出浅底（参考稿 ghost button） */
+    button.btn-secondary { background: transparent; color: var(--text-1); border-color: var(--border); }
+    button.btn-secondary:hover { background: var(--surface-2); border-color: var(--border-strong); }
+    button.btn-link { background: transparent; color: var(--brand-7); border-color: transparent; }
+    button.btn-link:hover { background: var(--surface-2); }
+
+    /* ---- 摘要字段行 ---- */
+    #fieldsEditor { display: flex; flex-direction: column; gap: 10px; }
+    .field-row { border: 1px solid var(--border); border-radius: var(--radius-btn); padding: 10px; display: flex; flex-direction: column; gap: 8px; background: var(--surface); }
+    /* 未勾选 = 该字段不参与生成：整行淡出（勾选框自身保持不透明，否则更难重新勾上） */
+    .field-row.is-off .field-label, .field-row.is-off .field-type, .field-row.is-off .field-prompt { opacity: .5; }
+    /* 窄窗口（如 Firefox 侧栏宽度的窗口）放不下「勾选 + 显示名 + 类型 + 三个按钮」时换行，
+       而不是把显示名压成 46px（2026-09-11 实测 372px 视口下就是如此） */
+    .field-head { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .field-label { flex: 1 1 140px; min-width: 0; }
+    .field-type { flex: 0 0 auto; width: auto; max-width: 140px; }
+    .field-prompt { display: block; resize: none; overflow-y: auto; min-height: 38px; max-height: 240px; }
+    .field-btn { width: 30px; height: 30px; flex: none; padding: 0; margin-top: 0; display: inline-flex; align-items: center; justify-content: center; background: transparent; color: var(--text-2); border: 1px solid var(--border); border-radius: var(--radius-btn); font-size: 13px; line-height: 1; }
+    .field-btn:hover { background: var(--surface-2); color: var(--text-1); }
+    .field-btn:disabled, .field-btn:disabled:hover { opacity: .35; cursor: default; background: transparent; color: var(--text-2); }
+    .field-del:hover { background: var(--err-bg); color: var(--err-fg); border-color: var(--err-bg); }
+    .add-row { display: flex; gap: 8px; align-items: center; margin-top: 12px; }
+    /* 勾选行（「包含图片」）：勾选框与文案同一行、垂直居中（label 全局是 block，这里改 flex） */
+    .check-row { display: flex; align-items: center; gap: 8px; margin: 12px 0 4px; font-size: 13px; color: var(--text-1); cursor: pointer; }
+    .add-row select { flex: 0 0 auto; width: auto; max-width: 172px; }
+    .add-row button { margin-top: 0; flex: 1; }
+    .inline-btn { flex: none; width: auto; margin-top: 0; }
+    .status { margin-top: 10px; padding: 8px; border-radius: var(--radius-btn); font-size: 12px; background: var(--surface-2); color: var(--text-2); text-align: center; }    .status.success { background: var(--ok-bg); color: var(--ok-fg); }
+    .status.error { background: var(--err-bg); color: var(--err-fg); }
+    .hide { display: none; }
+    .privacy-list { margin: 6px 0 0; padding-left: 18px; }
+    .privacy-list li { font-size: 13px; color: var(--text-2); line-height: 1.65; margin: 4px 0; }
+  </style>
+</head>
+<body>
+  <h1>网页分享助手 · 设置</h1>
+
+  <div class="section">
+    <div class="section-title">服务器设置</div>
+    <label>分享服务地址</label>
+    <input type="text" id="serverUrl" placeholder="https://account.example.com">
+    <div class="hint">默认已指向 <b>https://account.example.com</b>（账户与 API 所在域；分享链接在 share.example.com），通常无需修改；留空即使用默认。自建实例填自己的 Worker 地址（需带 /privacy 隐私政策页）。</div>
+    <button id="saveConfig" class="btn-primary">保存服务器设置</button>
+  </div>
+
+  <div class="section">
+    <div class="section-title">抓取设置</div>
+    <p class="section-desc">「抓取主内容」时提取正文的算法（不作用于完整页 / 选中）。切换即自动保存。</p>
+    <select id="extractionMethod">
+      <option value="readability" selected>Readability（浏览器阅读模式算法，更通用，推荐）</option>
+      <option value="custom">插件默认算法（可能会抓取更多额外内容，当Readability失效时可选择）</option>
+    </select>
+    <label class="check-row">
+      <input type="checkbox" id="includeImages">
+      <span>包含图片</span>
+    </label>
+    <div class="hint">仅对「主要内容 / 选中内容」生效：勾选后把页面图片一并内嵌进抓取结果（体积更大、上传更慢）。「完整页面」始终内嵌图片（自包含必需）。勾选即自动保存。</div>
+  </div>
+
+  <div class="section">
+    <div class="section-title">账户</div>
+    <div id="loginForm">
+      <label>用户名</label>
+      <input type="text" id="loginUsername" autocomplete="username">
+      <label>密码</label>
+      <input type="password" id="loginPassword" autocomplete="current-password">
+      <button id="loginBtn" class="btn-primary">登录</button>
+      <button id="registerBtn" class="btn-link" style="margin-top:8px">注册账号（跳转网页）</button>
+    </div>
+    <div id="loggedInView" class="hide">
+      <p>已登录：<b id="currentUsername"></b></p>
+      <button id="logoutBtn" class="btn-secondary">退出登录</button>
+    </div>
+  </div>
+
+  <div class="section">
+    <div class="section-title">摘要字段</div>
+    <p class="section-desc">自定义 AI 摘要的每个字段显示名、提示词与输出类型（字段 key 自动生成）；左侧勾选控制该字段是否参与生成，↑↓ 调整顺序。改动仅保存在本地浏览器。</p>
+    <div id="fieldsEditor"></div>
+    <div class="add-row">
+      <select id="addFieldType"></select>
+      <button id="addField" class="btn-secondary">添加字段</button>
+    </div>
+  </div>
+
+  <div class="section">
+    <div class="section-title">LLM 连接</div>
+    <p class="section-desc">摘要由扩展直接调用 LLM，配置只保存在本地浏览器，不会同步到服务器。</p>
+    <label>API Base URL</label>
+    <input type="text" id="llmApiBase" placeholder="https://api.openai.com/v1">
+    <div class="hint">填 API 根地址即可（如 https://api.openai.com/v1），无需追加 /chat/completions（已填完整端点也能识别）。OpenCode Go 订阅端点为 https://opencode.ai/zen/go/v1，其必需的 x-opencode-session 会话头由扩展自动带上。</div>
+    <label>模型</label>
+    <input type="text" id="llmModel" placeholder="gpt-4o-mini">
+    <label>API Key（仅保存在本地）</label>
+    <div style="display:flex;gap:6px">
+      <input type="password" id="llmApiKey" placeholder="sk-..." style="flex:1;min-width:0">
+      <button type="button" id="llmKeyToggle" class="btn-secondary inline-btn">显示</button>
+    </div>
+    <button id="llmTestBtn" class="btn-secondary">测试连接</button>
+    <div id="llmTestStatus" style="font-size:12px;color:var(--text-3);margin-top:6px"></div>
+    <div class="status" id="llmSaveStatus" style="font-size:12px">就绪</div>
+  </div>
+
+
+  <div class="section">
+    <div class="section-title">数据与隐私</div>
+    <p class="section-desc">扩展只处理下面这些数据；<b>没有</b>遥测、统计或广告，不出售数据，也不用你的内容训练模型。</p>
+    <ul class="privacy-list">
+      <li><b>抓取的网页内容</b>（HTML/文本/图片/元数据）：仅在你点击抓取后从当前标签页读取，上传到你配置的分享服务器以生成分享链接。</li>
+      <li><b>AI 摘要 / 网页问答</b>：页面文本与你的提问直接发送到<b>你自己配置</b>的 AI 服务商；<b>API Key 只保存在本机</b>（chrome.storage.local），只发往该端点，不会上传到分享服务器。</li>
+      <li><b>账号与登录</b>：用户名、密码、会话 Token 用于访问你的分享工作区（密码与 Token 在服务器侧只存哈希）。</li>
+      <li><b>本机设置</b>：服务器地址、AI 配置、摘要字段、抓取偏好——只存本机。</li>
+    </ul>
+    <p style="font-size:12.5px;margin:8px 0 0"><a id="privacyPolicyLink" href="#" target="_blank" rel="noopener">查看完整隐私政策</a></p>
+    <button id="clearLocalData" class="btn-secondary">清除本机登录与 AI 配置</button>
+    <div class="status" id="privacyStatus" style="font-size:12px">卸载扩展会删除全部本机数据</div>
+  </div>
+
+  <div class="status" id="statusBar">就绪</div>
+  <script src="llm-config.js"></script>
+  <script src="llm-prompt.js"></script>
+  <script src="llm-http.js"></script>
+  <script src="llm-parse.js"></script>
+  <script src="llm-api.js"></script>
+  <script src="options.js"></script>
+</body>
+</html>

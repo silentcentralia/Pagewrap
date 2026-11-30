@@ -1,0 +1,238 @@
+/**
+ * content-capture.js — 三条抓取管线：完整页面 / 主内容（Readability 或自研）/ 选中内容 + 后处理
+ *
+ * 由 content.js（1686 行单文件）按域拆出（F51 模块拆分，2026-09-22）。加载顺序见 extension/modules.json
+ * （manifest.content_scripts.js 必须与它逐字一致，守卫测试盯着）。
+ *
+ * 内容脚本运行在 isolated world 的同一全局词法环境里，跨文件约定（见 test/module-boundary.test.mjs）：
+ *   - 跨文件共享的行为一律 function（runPool / reportCaptureProgress / throwIfCaptureAborted / isCaptureAborted
+ *     与各抓取、抽取、渲染函数）；
+ *   - 取消标志本身是 content-runtime.js 的模块私有变量，其它文件只经 isCaptureAborted() /
+ *     throwIfCaptureAborted() 询问，不直接读标志（把隐式全局依赖收成具名接口）；
+ *   - 顶层 const 只在本文件内用；重名在浏览器会让整个文件 SyntaxError 不执行。
+ */
+async function captureFullPage(includeImages) {
+  reportCaptureProgress('serialize', {});
+  // 浏览器实际显示（currentSrc）的图 URL，按 document.images 文档序传给 embedImages——
+  // 供其内嵌"当前视口选中的 srcset 图"，保证长宽比与 width/height 框一致（防拉伸）
+  const liveSrcs = Array.from(document.images).map(img => img.currentSrc);
+  const doc = new DOMParser().parseFromString(document.documentElement.outerHTML, "text/html");
+  stripNoScripts(doc); // 前置移除 <noscript>：其内容经序列化→重解析从文本变真元素，会让克隆 img 序比 live document.images 多（BBC 分析像素即此）→ embedImages 索引对齐整页错位 + DOMPurify 拆壳成裸坏图
+  // 再移除克隆里「live 无对应 src+alt」的 img——head 里 <noscript><img> 内容在 DOMParser 重解析时被
+  // foster-parent 到 body 直下（不在任何 <noscript> 里，stripNoScripts 顾不到），是克隆比 live
+  // document.images 多的那部分（实测 BBC 分析像素）。按「src+alt 键在 live document.images 中不存在」
+  // 精确剔除，让克隆 img 集合与 live 逐位相等 → embedImages 的 liveSrcs（currentSrc 选中的 srcset 图）
+  // 索引对齐恢复、内嵌分辨率与长宽比不降级。lazy 图 src 为空时靠 alt 键 + live 同名 img 保持不误删。
+  const liveImgKeys = new Set();
+  for (const img of Array.from(document.images)) {
+    liveImgKeys.add((img.getAttribute('src') || '') + '\u0000' + (img.getAttribute('alt') || ''));
+  }
+  for (const img of Array.from(doc.querySelectorAll('img'))) {
+    if (!liveImgKeys.has((img.getAttribute('src') || '') + '\u0000' + (img.getAttribute('alt') || ''))) img.remove();
+  }
+  bakeInlineSvgSizes(doc, document); // 从 live 读内联 svg 实测尺寸烘进快照（防 h-[Npx] 类规则剥后 logo 撑爆）
+  freezeRootFontSize(doc, document); // 把 live 计算后的 html/body 根字号烘进快照（防组件作用域 62.5% 规则剥后整页字过小）
+  const baseUrl = document.baseURI;
+  const budget = createBudget(doc.documentElement.outerHTML);
+  throwIfCaptureAborted(); // serialize/克隆这段同步可能耗时，期间取消 → 在此立即中止，不浪费后续 Fetch
+  await inlineStylesheets(doc, baseUrl, budget); // 内部经 runPool 报 styles k/total
+  throwIfCaptureAborted();
+  if (includeImages) {
+    await embedImages(doc, baseUrl, budget, liveSrcs); // 内部经 runPool 报 images k/N
+    await embedInlineBackgrounds(doc, baseUrl, budget); // inline style url()（background-image 卡片缩略图等）同内嵌
+  }
+  throwIfCaptureAborted();
+  applyLayoutFixes(doc);
+  reportCaptureProgress('postprocess', {});
+  return {
+    html: doc.documentElement.outerHTML,
+    title: document.title,
+    url: window.location.href
+  };
+}
+
+/**
+ * 抓取主要内容 - 使用简单的阅读模式提取
+ */
+async function captureMainContent(includeImages) {
+  // 尝试使用智能提取
+  const article = extractArticleContent();
+
+  if (!article) {
+    // 如果智能提取失败，回退到完整页面
+    return captureFullPage(includeImages);
+  }
+
+  let html = buildArticleHtml(article);
+
+  if (includeImages) {
+    html = await processImages(html);
+  }
+
+  return {
+    html: html,
+    title: article.title || document.title,
+    url: window.location.href,
+    // 复用刚算好的正文克隆取摘要文本——否则 handleCapture 会再跑一遍 extractArticleContent
+    //（克隆 + 结构去噪 + 评分去噪全量重做），等于抓取主内容时白做一次
+    textContent: extractPlainText(article.el)
+  };
+}
+
+/**
+ * 以 Mozilla Readability 为主内容提取（默认算法）。在 DOM 克隆上运行，零 live 副作用：
+ * 先 flattenImmersive 把沉浸式翻译的 shadow 并入 light DOM（让译文对 Readability 可见），
+ * 再 DOMParser 成文档交给 Readability.parse()。返回阅读模式文章 HTML + 清洗后 textContent
+ * （供摘要）；不可读或库缺失时返回 null，由 handleCapture 回落自研算法 → 完整页。
+ */
+async function captureMainContentReadability(includeImages) {
+  if (typeof Readability === 'undefined') return null;
+  const cloneEl = flattenImmersive(document.documentElement);
+  const doc = new DOMParser().parseFromString(cloneEl.outerHTML, 'text/html');
+  let article;
+  try {
+    article = new Readability(doc, { keepClasses: false, charThreshold: 100 }).parse();
+  } catch (e) {
+    return null;
+  }
+  if (!article || !article.content) return null;
+  let html = buildArticleHtml({ title: article.title || document.title, content: article.content });
+  html = postProcessArticleHtml(html);
+  if (includeImages) html = await processImages(html);
+  return {
+    html: html,
+    title: article.title || document.title,
+    url: window.location.href,
+    textContent: article.textContent || ''
+  };
+}
+
+/**
+ * 「剥脚本后布局依赖 JS」的统一修正链（整页 / 阅读模式共用，顺序敏感，勿拆）：
+ * 剥可执行脚本 → deFillImages（Next.js fill 图 height:100% 拉长）→ linearizeSliders（JS 轮播撑出
+ * 大片空白）→ recontainAbsoluteMedia（绝对定位 fill 媒体逃逸到视口）→ neutralizeHeightChains
+ * （百分比高度链循环解析成巨值）→ overlayPlaceholderMedia（% 占位盒 + 随流媒体双高）。
+ * 只作用克隆 DOM，零 live 副作用；各步幂等。
+ */
+function applyLayoutFixes(doc) {
+  stripExecutableScripts(doc);
+  deFillImages(doc);
+  linearizeSliders(doc);
+  recontainAbsoluteMedia(doc);
+  neutralizeHeightChains(doc);
+  overlayPlaceholderMedia(doc);
+}
+
+/**
+ * 把阅读模式文章 HTML 重解析成 doc，复用整页/主内容共用的布局修正链
+ *（applyLayoutFixes：剥可执行脚本 + 五连布局修正）。
+ */
+function postProcessArticleHtml(html) {
+  const doc = new DOMParser().parseFromString(html, 'text/html');
+  stripNoScripts(doc);
+  applyLayoutFixes(doc);
+  return doc.documentElement.outerHTML;
+}
+
+/**
+ * 源头安全消毒：写库/上传前对抓取的 HTML 做全量净化（防属性型 XSS）。
+ * WHOLE_DOCUMENT 保留 <html>/<head>/<style> 与内联 CSS（自包含抓取的关键），只剥代码执行面：
+ * <script>、on* 事件属性、javascript: URL、<form>/<input>/<button>/<object>/<embed> 等。
+ * iframe：默认 DOMPurify 全剥——用户裁定（2026-08-23）为还原视频嵌入，**放行任意 https iframe**
+ * （对 F31「源头全消毒·全剥」的受控回退，接受重新打开 iframe 载体面）；仍强制剥 srcdoc（可内联
+ * 脚本的 XSS 载体）、非 https: 源、无 src 的 iframe（http:/data:javascript: 源照删）。
+ */
+function sanitizeCapturedHtml(html) {
+  if (!html || typeof DOMPurify === 'undefined') return html;
+  try {
+    // 预清洁 iframe：先按「任意 https」策略在 DOM 上收口（DOMPurify 的 uponSanitizeElement hook
+    // 里 node.remove() 在官方 re-serialize 时不生效，故在喂给 DOMPurify 前先剥掉不合格 iframe）。
+    // 保留：src 存在且解析为 https: 的 iframe（含协议相对 //host 在 https 页 = https）；
+    // 剥：无 src / about:blank / http: / data: / javascript:。srcdoc 一律剥（可内联脚本的 XSS 载体）。
+    let doc = null;
+    const styleCache = [];
+    if (typeof DOMParser !== 'undefined') {
+      doc = new DOMParser().parseFromString(html, 'text/html');
+      const iframes = doc.querySelectorAll('iframe');
+      for (const f of Array.from(iframes)) {
+        f.removeAttribute('srcdoc');
+        const src = f.getAttribute('src');
+        let keep = false;
+        try { keep = !!src && new URL(src, 'https://x/').protocol === 'https:'; } catch {}
+        if (!keep) f.parentNode && f.parentNode.removeChild(f);
+      }
+      // 保护 <style> 的 CSS 文本：DOMPurify 在整文档大而复杂的内联 <style>（完整页抓取把整个 Tailwind 工具类
+      // stylesheet 内联成巨大 <style>，内联字体后更大）上会解析失败并把整段 CSS 丢弃（实测 116KB Base.css →
+      // style 归零或只剩注释）——导致 nav/flex/logo 尺寸等所有工具类布局系统性崩溃。CSS 文本不是 HTML 型
+      // XSS 面（现代浏览器里 CSS url() 不执行脚本，on*/script/javascript: URL 都在 HTML 属性层被清），
+      // 故先暂存每个 <style> 的原文、用带标记的空 <style> 占位，让 DOMPurify 只清 HTML 元素层，消毒后填回。
+      styleCache.push(...Array.from(doc.querySelectorAll('style')).map((s, i) => {
+        const t = s.textContent;
+        s.setAttribute('data-ws-s', String(i));
+        s.textContent = '';
+        return t;
+      }));
+      html = doc.documentElement.outerHTML;
+    }
+    let cleaned = DOMPurify.sanitize(html, {
+      WHOLE_DOCUMENT: true,
+      // iframe 默认是 DOMPurify 的剥除对象，显式加回来保留（预清洁已把不合格的剥掉）
+      ADD_TAGS: ['iframe'],
+      ADD_ATTR: ['allow', 'allowfullscreen', 'loading', 'referrerpolicy', 'width', 'height', 'title', 'scrolling', 'frameborder']
+    });
+    // 把占位的空 <style> 填回 CSS 原文（保持 DOMPurify 对 HTML 层的清洗结果不变）
+    if (styleCache.length && typeof DOMParser !== 'undefined') {
+      try {
+        const cdoc = new DOMParser().parseFromString(cleaned, 'text/html');
+        for (const s of cdoc.querySelectorAll('style[data-ws-s]')) {
+          const i = Number(s.getAttribute('data-ws-s'));
+          if (styleCache[i] != null) s.textContent = styleCache[i];
+        }
+        cleaned = cdoc.documentElement.outerHTML;
+      } catch (e) { /* 回填失败则保留 DOMPurify 结果（安全降级，仅可能丢部分样式） */ }
+    }
+    return cleaned;
+  } catch (e) {
+    console.warn('[web-share] DOMPurify sanitize failed, returning raw html:', e);
+    return html;
+  }
+}
+
+/**
+ * 抓取选中内容
+ */
+async function captureSelection(includeImages) {
+  const selection = window.getSelection();
+
+  if (!selection || selection.rangeCount === 0 || selection.toString().trim() === '') {
+    throw new Error('请先选中要分享的内容');
+  }
+
+  const range = selection.getRangeAt(0);
+  const container = range.cloneContents();
+
+  // 创建临时容器提取HTML
+  const div = document.createElement('div');
+  div.appendChild(container);
+
+  let html = buildSelectionHtml(div.innerHTML, document.title);
+
+  if (includeImages) {
+    html = await processImages(html);
+  }
+
+  return {
+    html: html,
+    title: document.title + ' (片段)',
+    url: window.location.href,
+    // 选区文本与 html 同源同刻（cloneContents 的文本投影）——返回给 handleCapture 当摘要输入，
+    // 避免它在抓取结束后重读 window.getSelection()（那时选区可能已被改动/清空）
+    textContent: selection.toString()
+  };
+}
+
+/**
+ * 沉浸式翻译 wrap 展开：把 open shadow root 的子节点并入 light DOM，使译文随
+ * 序列化 HTML 保留。cloneNode(true) 不会复制 shadow root，因此这里先 clone，
+ * 再按序把原节点各 wrap 的 shadow 内容写入 clone 对应 wrap——对 live DOM 零副作用。
+ */

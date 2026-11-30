@@ -1,0 +1,402 @@
+let configCache = null;
+
+const statusBar = document.getElementById('statusBar');
+const serverUrlInput = document.getElementById('serverUrl');
+
+// 生产分享服务地址（F50）：留空即用默认；与 popup-core.js / background.js 同源字面量（守卫测试盯着）
+const DEFAULT_SERVER_URL = 'https://account.example.com';
+const extractionMethodSelect = document.getElementById('extractionMethod');
+const includeImagesCheckbox = document.getElementById('includeImages'); // 「包含图片」（2026-09-24 从面板抓取卡移入设置页）
+const loginForm = document.getElementById('loginForm');
+const loggedInView = document.getElementById('loggedInView');
+const loginUsername = document.getElementById('loginUsername');
+const loginPassword = document.getElementById('loginPassword');
+const currentUsername = document.getElementById('currentUsername');
+
+function showStatus(message, type = '') {
+  statusBar.textContent = message;
+  statusBar.className = 'status';
+  if (type) statusBar.classList.add(type);
+}
+
+async function loadConfig() {
+  if (configCache) return configCache;
+  configCache = await chrome.storage.local.get(['serverUrl', 'extractionMethod', 'includeImages', 'authToken', 'authUsername']);
+  return configCache;
+}
+
+function renderAuthUI() {
+  const loggedIn = !!(configCache && configCache.authToken);
+  loginForm.classList.toggle('hide', loggedIn);
+  loggedInView.classList.toggle('hide', !loggedIn);
+  if (loggedIn) currentUsername.textContent = configCache.authUsername || '';
+}
+
+document.addEventListener('DOMContentLoaded', async () => {
+  configCache = await loadConfig();
+  if (configCache.serverUrl) serverUrlInput.value = configCache.serverUrl;
+  if (configCache.extractionMethod) extractionMethodSelect.value = configCache.extractionMethod;
+  includeImagesCheckbox.checked = configCache.includeImages === true; // 缺键回落 false（与 background onInstalled 默认一致）
+  renderAuthUI();
+  initPrivacySection();
+});
+
+// 提取算法即时保存（不改服务器设置）
+extractionMethodSelect.addEventListener('change', async () => {
+  const method = extractionMethodSelect.value;
+  await chrome.storage.local.set({ extractionMethod: method });
+  showStatus('抓取算法已切换为 ' + (method === 'readability' ? 'Readability' : '插件默认算法'), 'success');
+});
+
+// 「包含图片」即时保存（main/selection 生效；full 恒内嵌）
+includeImagesCheckbox.addEventListener('change', async () => {
+  await chrome.storage.local.set({ includeImages: includeImagesCheckbox.checked });
+  showStatus('包含图片设置已保存', 'success');
+});
+
+document.getElementById('saveConfig').addEventListener('click', async () => {
+  const serverUrl = serverUrlInput.value.trim();
+  // F50：留空 = 使用默认服务器（不再要求必填）；填了就必须是合法 URL
+  if (serverUrl) {
+    try { new URL(serverUrl); } catch { showStatus('服务器地址格式无效', 'error'); return; }
+  }
+  await chrome.storage.local.set({ serverUrl });
+  configCache = null; configCache = await loadConfig();
+  showStatus(serverUrl ? '设置已保存' : '设置已保存（将使用默认服务器 ' + DEFAULT_SERVER_URL + '）', 'success');
+});
+
+document.getElementById('loginBtn').addEventListener('click', async () => {
+  // F50：未配置/未保存也回退默认服务器（首次使用不必先理解「服务器地址」是什么）
+  const serverUrl = (configCache && configCache.serverUrl) || serverUrlInput.value.trim() || DEFAULT_SERVER_URL;
+  try {
+    const res = await fetch(new URL('/api/login', serverUrl).href, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: loginUsername.value.trim(), password: loginPassword.value }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) { showStatus(data.error || '登录失败', 'error'); return; }
+    if (data.role === 'admin') { showStatus('管理员账户请在网页 /admin 管理，不能使用扩展', 'error'); return; }
+    await chrome.storage.local.set({ authToken: data.token, authUsername: data.username });
+    configCache = null; configCache = await loadConfig();
+    renderAuthUI();
+    showStatus('登录成功', 'success');
+  } catch (e) { showStatus('登录失败: ' + e.message, 'error'); }
+});
+
+document.getElementById('logoutBtn').addEventListener('click', async () => {
+  await chrome.storage.local.remove(['authToken', 'authUsername']);
+  configCache = null; configCache = await loadConfig();
+  renderAuthUI();
+  showStatus('已退出登录', 'success');
+});
+
+document.getElementById('registerBtn').addEventListener('click', () => {
+  const serverUrl = ((configCache && configCache.serverUrl) || serverUrlInput.value.trim()).replace(/\/$/, '');
+  if (!serverUrl) { showStatus('请先填写服务器地址', 'error'); return; }
+  chrome.tabs.create({ url: serverUrl + '/register' });
+});
+
+// ---- F29：AI 字段编辑器 + LLM 连接——本地存储（不同步 worker）----
+// 摘要改由扩展直连 LLM（llm-*.js 五件套，对外门面 window.LLMClient），LLM 配置与字段仅存 chrome.storage.local。
+
+const FIELD_TYPE_LABELS = {
+  rich_text: "富文本", outline: "大纲", bullet_list: "要点列表", task_list: "任务列表",
+  table: "表格", quote_list: "引用列表", markdown: "Markdown", text: "纯文本",
+};
+
+// 添加字段时的类型预设：按类型预填显示名与提示词（key 自动生成，见 FIELD_KEY_BASE）；prompt 必须含
+// {{content}} 占位符（LLMClient 据此注入页面正文）。2026-09-10 起与默认字段同类型的预设直接复用
+// LLMClient.DEFAULT_FIELDS 的提示词（drift 由 options 单测守卫），其余类型按同一体例维护。
+// 2026-10-11：任务列表预设改从 LLMClient.TASK_LIST_PROMPT 派生——老用户存储里的同一串由
+// llm-config.js 的 migrateTaskListPrompt 一次性替换，两处必须是同一串，不能各写一份。
+const FIELD_PRESETS = (() => {
+  const def = (window.LLMClient && window.LLMClient.DEFAULT_FIELDS) || {};
+  const presetOf = (key) => (def[key] && def[key].prompt) || '';
+  return {
+    rich_text:   { label: "内容总结", prompt: presetOf("summary") },
+    bullet_list: { label: "要点列表", prompt: presetOf("key_points") },
+    outline:     { label: "大纲",     prompt: presetOf("outline") },
+    task_list:   { label: "任务列表", prompt: (window.LLMClient && window.LLMClient.TASK_LIST_PROMPT) || '' },
+    table:       { label: "数据表格", prompt: "Extract the key metrics, numbers, and quantified facts from the page. Strict rules:\n1. Keep only statistics that matter to understanding the content.\n2. One fact per row, organized as a table.\n3. Note the context so figures are not taken out of context.\n4. Output directly without introductory phrases.\nReply in Chinese.\n\n{{content}}" },
+    quote_list:  { label: "引用列表", prompt: "Pick 2-3 quotes that best capture the author's core points. Strict rules:\n1. Quote the original text verbatim, do not paraphrase.\n2. Briefly explain why each quote matters.\n3. Output directly without introductory phrases.\nReply in Chinese.\n\n{{content}}" },
+    markdown:    { label: "Markdown 摘要", prompt: "Summarize the core content of the page as Markdown. Strict rules:\n1. State the core message the author wants to convey in 1-3 sentences.\n2. Strip away background, detail, and rhetoric; keep only the conclusion.\n3. Use Markdown structure (bold, short lists) only where it aids reading; no headings, no code fences.\n4. Output directly without introductory phrases.\nReply in Chinese.\n\n{{content}}" },
+    text:        { label: "关键文本", prompt: "Extract the few passages that carry the page's core message. Strict rules:\n1. Keep the original wording of each passage; do not paraphrase or add commentary.\n2. One passage per line, no bullet markers.\n3. Keep only what is essential to understanding the content.\nReply in Chinese.\n\n{{content}}" },
+  };
+})();
+
+// 各类型的字段 key 基名（添加时自动生成唯一 key，已占用则追加 _2/_3…）
+const FIELD_KEY_BASE = {
+  rich_text: "summary", outline: "outline", bullet_list: "key_points",
+  task_list: "action_items", table: "data", quote_list: "quotes",
+  markdown: "markdown", text: "text",
+};
+let fieldsCache = {}; // {key: {label,prompt,outputType,enabled}}
+
+const llmApiBaseInput = document.getElementById('llmApiBase');
+const llmModelInput = document.getElementById('llmModel');
+const llmApiKeyInput = document.getElementById('llmApiKey');
+const llmSaveStatus = document.getElementById('llmSaveStatus');
+let saveTimer = null;
+
+function el(tag, attrs = {}) {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "value") n.value = v;
+    else if (k === "className") n.className = v; // className 是属性而非属性节点，setAttribute('className') 不会反映到 class
+    else if (k === "textContent") n.textContent = v;
+    else n.setAttribute(k, v);
+  }
+  return n;
+}
+
+// 提示词框的高度上下限（与 CSS 的 .field-prompt min-height/max-height 同值，改一处要改两处）
+const PROMPT_MIN_HEIGHT = 38;
+const PROMPT_MAX_HEIGHT = 240;
+
+function renderFieldEditor() {
+  const box = document.getElementById("fieldsEditor");
+  box.innerHTML = "";
+  const keys = Object.keys(fieldsCache);
+  for (const [i, key] of keys.entries()) {
+    const f = fieldsCache[key];
+    const row = document.createElement("div");
+    row.className = "field-row";
+    row.dataset.fieldRow = "1";
+    row.dataset.key = key; // key 自动生成、不在界面展示
+
+    const head = document.createElement("div");
+    head.className = "field-head";
+    // 顺序：启用勾选 → 显示名 → 输出类型 → 排序/删除。勾选放最左（这一行的开关），
+    // 未勾选时整行淡出（见 .field-row.is-off），否则「禁用」在界面上看不出任何区别。
+    const enChk = el("input", { type: "checkbox", className: "field-enabled", title: "启用该字段（取消勾选后不参与摘要生成）" });
+    enChk.checked = f.enabled !== false;
+    // 显式 type="text"：`<input>` 不带 type 属性时匹配不到 CSS 的 input[type=text] 规则（2026-09-11 修）
+    const labelIn = el("input", { type: "text", className: "field-label", value: f.label || "", placeholder: "显示名", title: "字段显示名（分享页上的标题）" });
+    const typeSel = el("select", { className: "field-type", title: "输出类型（决定分享页怎么渲染这个字段）" });
+    for (const [t, l] of Object.entries(FIELD_TYPE_LABELS)) {
+      const o = document.createElement("option"); o.value = t; o.textContent = l;
+      if (t === f.outputType) o.selected = true; typeSel.appendChild(o);
+    }
+    const up = el("button", { type: "button", textContent: "↑", className: "field-btn field-up", title: "上移" });
+    const down = el("button", { type: "button", textContent: "↓", className: "field-btn field-down", title: "下移" });
+    const del = el("button", { type: "button", textContent: "✕", className: "field-btn field-del", title: "删除该字段" });
+    up.disabled = i === 0;                 // 首行无处可上移、末行无处可下移：置灰而非静默无效
+    down.disabled = i === keys.length - 1;
+    head.append(enChk, labelIn, typeSel, up, down, del);
+    const promptTa = el("textarea", { className: "field-prompt", rows: 2, value: f.prompt || "", placeholder: "提示词（{{content}} 会被替换成页面正文）", title: "提示词；{{content}} 会被替换成页面正文" });
+    row.append(head, promptTa);
+    box.appendChild(row);
+    // 高度按内容自适应（宽度由 resize:none 锁死——否则可被拖出卡片外，2026-09-11 修）。
+    // 必须在入 DOM 之后量，元素游离时 scrollHeight 恒 0。
+    autoGrowPrompt(promptTa);
+    const syncEnabled = () => row.classList.toggle("is-off", !enChk.checked);
+    syncEnabled();
+    // 事件：变更 → collect → scheduleSave（本地 debounce 保存）。类型切换时若 label/prompt 仍是上一类型预设
+    // 则自动换上新类型预设（fieldsCache 在 collect 后为最新类型）。prevType 在切换后同步更新——
+    // 否则同一轮渲染内再切一次类型会拿旧预设做「未被改过」判定，把用户刚改的 label/prompt 覆盖掉。
+    let prevType = f.outputType;
+    labelIn.addEventListener("input", () => { collectFields(); scheduleSave(); });
+    promptTa.addEventListener("input", () => { autoGrowPrompt(promptTa); collectFields(); scheduleSave(); });
+    typeSel.addEventListener("change", () => {
+      const nt = typeSel.value, op = FIELD_PRESETS[prevType];
+      const untouched = !op || (labelIn.value === op.label && promptTa.value === op.prompt);
+      if (untouched && FIELD_PRESETS[nt]) {
+        labelIn.value = FIELD_PRESETS[nt].label;
+        promptTa.value = FIELD_PRESETS[nt].prompt;
+        autoGrowPrompt(promptTa);
+      }
+      prevType = nt;
+      collectFields(); scheduleSave();
+    });
+    enChk.addEventListener("change", () => { syncEnabled(); collectFields(); scheduleSave(); });
+    up.addEventListener("click", () => moveField(key, -1));
+    down.addEventListener("click", () => moveField(key, 1));
+    del.addEventListener("click", () => { delete fieldsCache[key]; renderFieldEditor(); scheduleSave(); });
+  }
+}
+
+// 提示词框高度随内容增长（上限由 CSS max-height:240px 截断，超出改为内部滚动）。
+// 默认提示词 7~9 行，固定 rows=2 时只能看见开头两句，用户得在小框里滚着读。
+function autoGrowPrompt(ta) {
+  ta.style.height = "auto";
+  const natural = ta.scrollHeight || 0;   // jsdom 恒 0 → 回落 min-height
+  const target = Math.min(natural ? natural + 2 : 0, PROMPT_MAX_HEIGHT);
+  ta.style.height = Math.max(target, PROMPT_MIN_HEIGHT) + "px";
+}
+
+// 窗口变窄 → 同样的提示词换行更多 → 渲染时算好的高度会截断内容，需要按新宽度重算。
+// 宽度守卫：只看编辑器宽度是否真的变了，避免其它 resize（如高度变化）反复强制布局。
+let lastPromptWidth = -1;
+window.addEventListener("resize", () => {
+  const w = document.getElementById("fieldsEditor").clientWidth;
+  if (w === lastPromptWidth) return;
+  lastPromptWidth = w;
+  document.querySelectorAll(".field-prompt").forEach(autoGrowPrompt);
+});
+
+function collectFields() {
+  const next = {};
+  document.querySelectorAll("[data-field-row]").forEach((row) => {
+    const key = row.dataset.key;
+    const prompt = row.querySelector(".field-prompt").value.trim();
+    if (!key || !prompt) return;
+    next[key] = {
+      label: row.querySelector(".field-label").value.trim() || key,
+      prompt,
+      outputType: row.querySelector(".field-type").value,
+      enabled: row.querySelector(".field-enabled").checked,
+    };
+  });
+  fieldsCache = next;
+  return next;
+}
+
+function moveField(key, dir) {
+  const keys = Object.keys(fieldsCache);
+  const i = keys.indexOf(key);
+  const j = i + dir;
+  if (i < 0 || j < 0 || j >= keys.length) return;
+  // 相邻交换：移动的是 i，落到 j=i+dir 的位置，其余顺延
+  const reordered = {};
+  for (let idx = 0; idx < keys.length; idx++) {
+    if (idx === i) reordered[keys[j]] = fieldsCache[keys[j]];
+    else if (idx === j) reordered[keys[i]] = fieldsCache[keys[i]];
+    else reordered[keys[idx]] = fieldsCache[keys[idx]];
+  }
+  fieldsCache = reordered; renderFieldEditor(); scheduleSave();
+}
+
+// 从 chrome.storage.local 读 LLM 配置（apiKey 明文存本地——扩展 token 同级别本地存储，已知限制）。
+// 读失败不抛：设置页其余部分（服务器/登录）仍可用，只把错误写到保存状态行（此前无 try/catch，
+// 一次读失败会让字段编辑器整体白屏）。
+async function loadLlm() {
+  try {
+    const llm = await LLMClient.loadConfig();
+    fieldsCache = { ...llm.fields };
+    llmApiBaseInput.value = llm.apiBase || '';
+    llmModelInput.value = llm.model || '';
+    llmApiKeyInput.value = llm.apiKey || '';
+  } catch (e) {
+    fieldsCache = {};
+    llmSaveStatus.textContent = '读取设置失败：' + (e && e.message ? e.message : e);
+  }
+  renderFieldEditor();
+}
+
+function scheduleSave() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(saveLlm, 800);
+  llmSaveStatus.textContent = "保存中…";
+}
+
+// 本地 debounce 保存：字段 + LLM 连接写入 chrome.storage.local，不同步 worker。
+async function saveLlm() {
+  const cfg = {
+    apiBase: llmApiBaseInput.value.trim(),
+    model: llmModelInput.value.trim(),
+    apiKey: llmApiKeyInput.value.trim(),
+    fields: collectFields(),
+  };
+  try {
+    await LLMClient.saveConfig(cfg);
+    llmSaveStatus.textContent = "已保存 " + new Date().toLocaleTimeString();
+  } catch (e) {
+    llmSaveStatus.textContent = "保存失败：" + e.message;
+  }
+}
+
+// API Key 密码框显示切换
+document.getElementById("llmKeyToggle").addEventListener("click", () => {
+  const isPwd = llmApiKeyInput.type === "password";
+  llmApiKeyInput.type = isPwd ? "text" : "password";
+  document.getElementById("llmKeyToggle").textContent = isPwd ? "隐藏" : "显示";
+});
+
+// LLM 连接输入变更 → 本地 debounce 保存
+["llmApiBase", "llmModel", "llmApiKey"].forEach((id) => {
+  document.getElementById(id).addEventListener("input", () => scheduleSave());
+});
+
+// 添加字段的类型选择（与行内类型下拉共用 FIELD_TYPE_LABELS）
+(function populateAddType() {
+  const sel = document.getElementById("addFieldType");
+  if (!sel) return;
+  for (const [t, l] of Object.entries(FIELD_TYPE_LABELS)) {
+    const o = document.createElement("option"); o.value = t; o.textContent = l; sel.appendChild(o);
+  }
+})();
+
+// 自动生成唯一 key：类型基名 + 冲突时追加 _2/_3…
+function nextFieldKey(type) {
+  const base = FIELD_KEY_BASE[type] || "custom";
+  let n = "", i = 2;
+  while (Object.keys(fieldsCache).includes(base + n)) n = "_" + (i++);
+  return base + n;
+}
+
+document.getElementById("addField").addEventListener("click", () => {
+  const type = document.getElementById("addFieldType").value;
+  const preset = FIELD_PRESETS[type] || FIELD_PRESETS.rich_text;
+  const key = nextFieldKey(type);
+  fieldsCache[key] = { label: preset.label, prompt: preset.prompt, outputType: type, enabled: true };
+  renderFieldEditor(); scheduleSave();
+});
+
+// 测试连接：扩展直接 fetch 用户配置的 OpenAI 兼容端点发最小 chat 请求（"ping"），
+// 不再经 worker /api/me/llm-test（worker 转发方式已搁置）。
+const LLM_TEST_TIMEOUT_MS = 30000;
+async function testLlm() {
+  const statusEl = document.getElementById("llmTestStatus");
+  const btn = document.getElementById("llmTestBtn");
+  statusEl.textContent = "测试中…"; statusEl.style.color = "var(--text-3)";
+  btn.disabled = true; // 防重复点击并发请求
+  try {
+    await LLMClient.testConnection({
+      apiBase: llmApiBaseInput.value.trim(),
+      model: llmModelInput.value.trim(),
+      apiKey: llmApiKeyInput.value.trim(),
+    }, { timeoutMs: LLM_TEST_TIMEOUT_MS });
+    statusEl.textContent = "连接成功"; statusEl.style.color = "var(--ok-fg)";
+  } catch (e) {
+    if (e?.name === "AbortError" || /请求超时/.test(e.message)) { statusEl.textContent = "测试超时（30s）"; }
+    else { statusEl.textContent = e.message || "测试失败"; }
+    statusEl.style.color = "var(--err-fg)";
+  } finally {
+    btn.disabled = false;
+  }
+}
+document.getElementById("llmTestBtn").addEventListener("click", testLlm);
+
+// ---- 数据与隐私（F46）----
+// 隐私政策链接跟随已保存的服务器地址（自建实例自带政策页），未配置时用生产地址（F50）。
+function privacyPolicyUrl() {
+  const base = ((configCache && configCache.serverUrl) || DEFAULT_SERVER_URL).replace(/\/+$/, '');
+  return base + '/privacy';
+}
+// DOM 引用在脚本加载时就取好（与文件其余部分一致）：DOMContentLoaded 处理器是 async，
+// 若在 await 之后再调 document.getElementById，页面/测试 DOM 已销毁时会抛
+// 「Cannot read properties of undefined (reading 'getElementById')」。
+const privacyPolicyLinkEl = document.getElementById('privacyPolicyLink');
+const clearLocalDataBtn = document.getElementById('clearLocalData');
+const privacyStatusEl = document.getElementById('privacyStatus');
+function initPrivacySection() {
+  const link = privacyPolicyLinkEl;
+  if (link) link.href = privacyPolicyUrl();
+  const clearBtn = clearLocalDataBtn;
+  const statusEl = privacyStatusEl;
+  if (clearBtn) {
+    clearBtn.addEventListener('click', async () => {
+      // 只清凭据与 AI 配置（服务器地址/抓取偏好属设置，保留）；卸载扩展会清掉全部本机数据
+      try {
+        await chrome.storage.local.remove(['authToken', 'authUsername', 'llm', 'llmCapabilities']);
+        configCache = { ...(configCache || {}), authToken: undefined, authUsername: undefined };
+        if (typeof renderAuthUI === 'function') renderAuthUI();
+        if (statusEl) statusEl.textContent = '已清除本机登录状态与 AI 配置';
+      } catch (e) {
+        if (statusEl) statusEl.textContent = '清除失败：' + (e && e.message ? e.message : e);
+      }
+    });
+  }
+}
+
+loadLlm();

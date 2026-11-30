@@ -1,0 +1,55 @@
+# macOS
+.DS_Store
+
+# Claude Code / pi / omp / superpowers 会话与本地工具目录（不入库）
+.claude/
+.pi/
+.omp/
+.superpowers/
+
+# 开发过程与 AI 协作内部文档（本地保留，不入库）
+CLAUDE.md
+PROGRESS.md
+DECISIONS.md
+feature_list.json
+init.sh
+docs/superpowers/
+docs/STORE.md
+docs/LESSONS.md
+docs/PRD.md
+docs/PRD-v0.3.md
+docs/testing.md
+
+# 依赖
+node_modules/
+
+# 构建输出
+extension/dist/
+
+# Playwright MCP 工具产物（快照/控制台日志）
+.playwright-mcp/
+
+# playwright-cli 会话产物（快照/控制台日志）
+.playwright-cli/
+
+# Wrangler 本地状态
+worker/.wrangler/
+
+# 本地开发密钥（ADMIN_PASSWORD 等，不入库）
+worker/.dev.vars
+
+# 原始插件安装包（4MB 二进制，插件更新后从官方重新下载）
+*.xpi
+
+# Obsidian Web Clipper 插件工作副本与已废弃文档（设计参考，不入库——DECISIONS 2026-06-11/08-03）
+clipper@obsidian_md/
+docs/clipper-remote-push.md
+docs/superpowers/plans/2026-06-11-obsidian-clipper-remote-push.md
+docs/superpowers/specs/2026-06-11-obsidian-clipper-remote-push-design.md
+
+# 参考/调试产物（Schwab 等页面抓取对照样本、API 响应 JSON，不入库）
+ref/
+
+# 本地草稿/素材（不入库）
+web-share-logo-v2.svg
+项目全文件图解.html

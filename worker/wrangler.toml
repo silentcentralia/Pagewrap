@@ -1,0 +1,39 @@
+name = "web-share"
+main = "src/worker.js"
+compatibility_date = "2024-01-01"
+account_id = "your-cloudflare-account-id"
+
+# 自定义域名路由（wrangler v4 规范：[[routes]] 表数组；zone 须在 account_id 对应账号下）
+# 账户域（F43 隔离）：登录、我的剪辑、管理后台、API——token 所在域
+[[routes]]
+pattern = "account.example.com"
+custom_domain = true
+
+# 内容域（F43 隔离）：只服务分享查看 /{shortId} 与 /assets/*——用户上传内容所在域
+[[routes]]
+pattern = "share.example.com"
+custom_domain = true
+
+
+# R2 存储绑定 - 需要先创建 bucket
+# 运行: wrangler r2 bucket create web-share-storage
+[[r2_buckets]]
+binding = "SHARE_BUCKET"
+bucket_name = "web-share-storage"
+
+# 多用户模式：admin 用户名（密码用 wrangler secret put ADMIN_PASSWORD 或 worker/.dev.vars 配置）
+# 不配 ADMIN_PASSWORD 即为开放模式（无需登录）
+[vars]
+ADMIN_USERNAME = "admin"
+# 分享内容域（F43）：用户上传/抓取的 HTML 走这个域，与账户界面（account.example.com）不同源。
+# 本地开发 / *.workers.dev 视为同源（见 util.js isLocalRequest），不受此变量影响。
+CONTENT_HOST = "share.example.com"
+# 账户域：内容域上访问账户页面（/app、/login 等）时 302 到这里（对老书签/老配置友好）
+ACCOUNT_HOST = "account.example.com"
+
+# D1 数据库绑定 - 多用户模式的 users/sessions/shares 表
+[[d1_databases]]
+binding = "DB"
+database_name = "web-share-db"
+# 生产部署时用 wrangler d1 create 创建后回填（见 docs/deploy.md）
+database_id = "your-d1-database-id"

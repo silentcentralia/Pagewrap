@@ -1,0 +1,16 @@
+{
+  "name": "web-share-extension",
+  "version": "1.0.0",
+  "description": "网页分享助手浏览器扩展 - 支持 Chrome 和 Firefox",
+  "private": true,
+  "scripts": {
+    "build": "node build.js",
+    "build:chrome": "node build.js chrome",
+    "build:firefox": "node build.js firefox",
+    "test": "node --test test/*.test.mjs"
+  },
+  "devDependencies": {
+    "dompurify": "^3.4.14",
+    "jsdom": "^22.1.0"
+  }
+}

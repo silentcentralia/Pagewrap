@@ -1,0 +1,975 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <link rel="stylesheet" href="vendor/overlayscrollbars/overlayscrollbars.min.css">
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    /* 吸顶耦合值：账户条固定高度 = 折叠标题栏吸顶 top 偏移，保证滚动时两者无缝贴合（零缝隙零重叠） */
+    :root {
+      color-scheme: light dark; /* 跟随系统深色模式（2026-09-25 现代化改版） */
+      /* 吸顶耦合值：账户条固定高度 = 折叠标题栏吸顶 top 偏移，保证滚动时两者无缝贴合（零缝隙零重叠）。
+         46px = 30px 按钮 + 上下各 8px 呼吸（2026-09-25 用户反馈：38px 时上下只剩 ~3px，太局促）。 */
+      --strip-h: 46px;
+
+      /* —— 现代化设计系统令牌（参考 ref/web-share-modern-source.html）——
+         高阶松针翡翠绿（白昼深邃利落、夜间翡翠通透）+ 暖调 ivory/obsidian 底色 */
+      --brand-1: light-dark(#eaf5ee, #1e3427);      /* 品牌浅底（选中态/问题底） */
+      --brand-2: light-dark(#d5ebd9, #284433);      /* 次浅 */
+      --brand-5: light-dark(#176b4b, #6bc797);      /* 主操作色（白昼森林绿 / 暗夜翡翠） */
+      --brand-6: light-dark(#135a3f, #7cd3a5);      /* hover */
+      --brand-7: light-dark(#176b4b, #6bc797);      /* active / 字段强调 / 图标点缀 */
+      --brand-ink: light-dark(#ffffff, #10281b);    /* 主按钮文字 */
+      --brand-ink-soft: light-dark(#176b4b, #6bc797); /* 品牌浅底上的文字 */
+
+      /* 中性表面与文本 */
+      --bg: light-dark(#ffffff, #161a18);           /* 页面背景（纯白 / 黑曜石） */
+      --surface: light-dark(#ffffff, #1e2421);      /* 卡片/表面 */
+      --surface-2: light-dark(#f4f6f4, #272e2a);    /* 次级表面（hover / 标签） */
+      --surface-3: light-dark(#e5e9e6, #364039);    /* 悬停更深底 */
+      --text-1: light-dark(#1c211e, #edf3ef);       /* 主文本（森林黑炭） */
+      --text-2: light-dark(#4a544d, #b2bcb5);       /* 次级文本 */
+      --text-3: light-dark(#747d77, #7d8880);       /* 辅助文本/图标 */
+      --border: light-dark(#e5e9e6, #2d3630);       /* 极细分隔线 */
+      --border-strong: light-dark(#d1d8d3, #3d4941);
+
+      /* 状态色（Toast / 失败详情盒） */
+      --ok-bg: light-dark(#eaf5ee, #1e3427);
+      --ok-fg: light-dark(#176b4b, #6bc797);
+      --err-bg: light-dark(#fdf2f2, #382022);
+      --err-fg: light-dark(#c53030, #f58989);
+      --err-line: light-dark(#fed7d7, #5a2e32);
+      --warn-bg: light-dark(#fef9ee, #36291a);
+      --warn-fg: light-dark(#b7791f, #ecc94b);
+
+      /* 圆角：--radius-btn 所有按钮统一切线圆角；--radius-card 仍用于问答气泡/弹窗 */
+      --radius-btn: 8px;
+      --radius-card: 10px;
+    }
+
+    body {
+      width: 380px;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Microsoft YaHei", sans-serif;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+      /* 统一底色（F33c）+ 深色模式跟随系统（2026-09-25） */
+      background: var(--bg);
+      color: var(--text-1);
+      scrollbar-width: thin; /* Firefox 窄滚动条 */
+      scrollbar-color: light-dark(rgba(0,0,0,0.18), rgba(255,255,255,0.18)) transparent;
+    }
+
+    /* 窄滚动条（webkit/Blink）：隐藏轨道，保留细滑块（overlay 平台滚动时自然显示、静止隐藏） */
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: light-dark(rgba(0,0,0,0.22), rgba(255,255,255,0.22)); border-radius: 3px; }
+    ::-webkit-scrollbar-thumb:hover { background: light-dark(rgba(0,0,0,0.35), rgba(255,255,255,0.35)); }
+    /* OverlayScrollbars 自绘滚动条主题：细、低饱和灰，贴合品牌（OS 隐藏原生滚动条后生效） */
+    .os-scrollbar { --os-size: 8px; }
+    .os-scrollbar .os-scrollbar-track { background: transparent; }
+    .os-scrollbar .os-scrollbar-handle { background: light-dark(rgba(0,0,0,0.28), rgba(255,255,255,0.28)); }
+    .os-scrollbar .os-scrollbar-handle:hover { background: light-dark(rgba(0,0,0,0.45), rgba(255,255,255,0.45)); }
+
+    .container {
+      /* 尺寸与滚动模型（2026-09-23 二轮）：容器是竖向 flex 列，负责「展开的 frame 吃掉剩余空间、
+         其余 frame 保持完整可见」，并作为极端矮窗下的**兜底滚动**容器（正常尺寸下永不滚）。
+         popup 保持随内容自适应高度：只用 max-height 封顶在浏览器弹窗上限（600px），
+         内容短时弹窗就短；内容超出时由展开 frame 的内容体自己滚。 */
+      display: flex;
+      flex-direction: column;
+      box-sizing: border-box;
+      max-height: 600px;
+      overflow-y: auto;
+      /* 顶部不设 padding：账户条贴紧插件顶，取消“栏位与最上方名称之间”的空隙。
+         底部也不预留固定留白：固定的「保存并生成链接」已移入顶部账户条，空 #bottomBar 不占位，
+         问答输入坞（#qaCompose，容器 flex 列的最后一个子项）自己占住最底部那一栏。 */
+      padding: 0;
+    }
+
+    /* frame 现代化（2026-09-25）：放弃「每张卡各自圆角 + 描边 + 投影」的卡片堆叠，
+       改为单张表面上的扁平分区——帧与帧之间只用一条细分隔线（参考稿 workspace/disclosure 结构）。 */
+    .section {
+      background: transparent;
+      padding: 15px;
+      margin: 0;
+      border-top: 1px solid var(--border);
+    }
+    /* 首帧紧贴账户条（账户条自带 border-bottom），不重复画线 */
+    .account-strip + .section { border-top: none; }
+
+    /* 顶部账户条吸顶：已登录/我的剪辑/设置常驻悬浮于插件顶端（滚动不消失） */
+    .account-strip {
+      position: sticky;
+      top: 0;
+      /* 固定高度且**不参与收缩**：容器是 flex 列，内容超出时若允许收缩会把 38px 的账户条压矮，
+         而 .acc-header 的吸顶 top 是写死的 var(--strip-h)=38px → 标题栏相对所在分区下移，
+         分区顶端露出一条缝（2026-09-25 用户实测「展开网页抓取后标题栏略微下移」的根因）。
+         flex:0 0 auto 与「收起态 frame 不收缩」同一套模型：溢出交给容器兜底滚动。 */
+      flex: 0 0 auto;
+      height: var(--strip-h); /* 固定高度，与 .acc-header 的吸顶 top 用同一变量，滚动时贴合不露缝 */
+      z-index: 30;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 0 14px;
+      background: var(--bg);
+      border-bottom: 1px solid var(--border);
+      font-size: 13px;
+    }
+    .acc-brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+    .brand-mark {
+      width: 22px;
+      height: 22px;
+      border-radius: 7px;
+      display: inline-grid;
+      place-items: center;
+      color: var(--brand-7);
+      background: var(--brand-1);
+      flex-shrink: 0;
+    }
+    .brand-mark svg {
+      width: 14px;
+      height: 14px;
+      display: block;
+    }
+    /* 登录态文本：过长时省略号收缩（顶栏右侧三个按钮常驻，宽度优先让给操作区） */
+    #accountState {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-3);
+    }
+    /* 右侧三个操作按钮（保存并生成链接/我的剪辑/设置）：同一套次级中性样式，外观与颜色统一 */
+    .acc-actions { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
+    /* 次级操作 = 幽灵按钮（无灰底/无描边），hover 才浮出一层浅底——参考稿 ghost/icon button 语言 */
+    .strip-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      height: 30px;
+      padding: 0 8px;
+      background: transparent;
+      color: var(--text-2);
+      border: 1px solid transparent;
+      border-radius: var(--radius-btn);
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 500;
+      line-height: 1;
+      white-space: nowrap;
+      transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+    .strip-btn:hover {
+      background: var(--surface-2);
+      color: var(--text-1);
+    }
+    /* 保存/我的剪辑：未登录（无 .primary）hover 保持中性（--surface-3），不显主题色；登录后（.primary）hover 才用品牌奶绿 */
+    #saveBtn:not(.primary):hover,
+    #openLibrary:not(.primary):hover {
+      background: var(--surface-3);
+      color: var(--text-1);
+      border-color: transparent;
+    }
+    /* 保存并生成链接 / 我的剪辑：始终显示（未登录灰色），登录后主题色（品牌高阶翡翠绿）——renderAccountState 切换 .primary */
+    .strip-btn.primary {
+      background: var(--brand-5);
+      color: var(--brand-ink);
+      border-color: transparent;
+      font-weight: 600;
+      box-shadow: 0 1px 2px rgba(23, 107, 75, 0.18);
+    }
+    .strip-btn.primary:hover {
+      background: var(--brand-6);
+      color: var(--brand-ink);
+      border-color: transparent;
+    }
+    .strip-btn.primary:active {
+      background: var(--brand-7);
+    }
+    .strip-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    /* 设置按钮：齿轮图标（仅图标，窄方形） */
+    .strip-btn-icon {
+      width: 32px;
+      height: 32px;
+      padding: 0;
+    }
+    .strip-btn-icon svg { display: block; }
+    /* 保存并生成链接：固定最小宽度，防「正在上传…」文案更短时按钮宽度跳动（顶栏按钮整体右对齐，宽度变化会左移后面的按钮） */
+    #saveBtn { min-width: 108px; justify-content: center; }
+
+    /* Accordion（单开手风琴）：标题栏可点击切换内容展开/折叠。
+       尺寸与滚动模型（2026-09-23 二轮）：容器（.container）是竖向 flex 列——账户条与**收起态** frame
+       都是 flex:0 0 auto（自然高度、永不收缩 → 永远完整可见），**展开态** frame 是 flex:1 1 auto
+       （吃掉剩余空间），其内容体（.acc-body.expanded）才是滚动容器；视口装不下时由该内容体自己滚，
+       整个侧栏不再整体滚动（只有极端矮窗、连三张卡的标题+控件都装不下时，容器才出现兜底滚动）。
+       箭头 ▾ 折叠时旋转 -90° 变为 ▸。 */
+    /* 收起态 frame：自然高度且不参与收缩（保证「其他 frame 依然显示」） */
+    .section.accordion {
+      flex: 0 0 auto;
+      padding: 0;
+      /* 扁平分区（2026-09-25）：不再有卡片圆角，帧与帧之间靠细分隔线 */
+      border-radius: 0;
+    }
+    /* 展开态 frame = 竖向 flex 列：标题栏/不可折叠区保持自然高度，内容体吃掉剩余空间并自己滚。
+       min-height 是兜底地板：标题栏(45) + 最高的控件区(抓取卡 142) 已占 ~187，留 300 才能保住
+       ≥110px 的可用内容区。窗口/popup 装不下「账户条 + 三个 frame（展开那个 ≥300）」时，
+       宁可让容器出现兜底滚动，也不把预览/摘要/问答压成一条缝。
+       注意：**这里不能写 overflow:hidden**——那会把本 section 变成滚动容器（scrollport），
+       使 .acc-header 的 position:sticky/top:var(--strip-h) 改为相对本 section 定位，而它永不滚动
+       → 标题栏被永久下推 38px（展开的 frame 上方出现一条空白带、标题压住下方控件区）。
+       内容体本身已是 flex:1 + min-height:0 + overflow-y:auto，不会溢出；min-height 地板保证
+       头部与控件区也不会被挤出 section。 */
+    .section.accordion:has(> .acc-body.expanded) {
+      display: flex;
+      flex-direction: column;
+      flex: 1 1 auto;
+      min-height: 300px;
+    }
+    .section.accordion:has(> .acc-body.expanded) > :not(.acc-body) {
+      flex: 0 0 auto; /* 头部与控件区（.acc-header/.acc-static/#qaCompose）永不收缩：无论窗口多矮都完整可见 */
+    }
+    .acc-header {
+      /* 吸顶：滚动时标题栏钉在账户条正下方——top 与账户条高度用同一变量，无缝贴合（无缝隙无重叠） */
+      position: sticky;
+      top: var(--strip-h);
+      z-index: 6;
+      display: flex;
+      align-items: center;
+      width: 100%;
+      height: 44px;
+      padding: 0 14px;
+      background: var(--bg);
+      border: none;
+      font-size: 14px;
+      color: var(--text-1);
+      font-weight: 600;
+      text-align: left;
+    }
+    /* 可点性（2026-09-25 三轮，用户裁定「只取消收起、保留切换」）：
+       只有「已收起 + 有内容」的卡标题栏可点（点 = 切过来看它的内容，原来那张自动收起）；
+       已展开的卡不再能手动收起——收起后只剩一个空标题，没有意义。
+       可点性由 popup-shell.js 用 role/tabindex 同步，故样式一并挂在 [role=button] 上：
+       不可点时既没有 pointer 光标、也没有悬停底色，键盘 tab 序列里也不出现。 */
+    .acc-header[role="button"] {
+      cursor: pointer;
+      transition: background 0.15s ease;
+    }
+    .acc-header[role="button"]:hover {
+      background: var(--surface-2);
+    }
+    /* 标题栏可点时是 div[role=button]（状态徽章旁要放「取消」按钮，button 不能嵌 button）：补键盘焦点环 */
+    .acc-header:focus-visible {
+      outline: 2px solid var(--brand-5);
+      outline-offset: -2px;
+    }
+    /* 标题（左）吃掉剩余空间 → 状态徽章 / 取消按钮 / 箭头一起被推到右侧。
+       顺序固定为 [标题 flex:1] [状态徽章] [取消] [箭头]：后三者定宽或右对齐，
+       故「取消」按钮的位置只由右内边距决定，不随状态文案长短移动。 */
+    .acc-title {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      flex: 1 1 auto;
+      min-width: 0;
+      font-size: 14px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+    /* 卡片名优先保住可读性：至少 4em（= 4 个汉字，卡片名最长就是 4 字：网页抓取 / 网页问答），
+       压缩时先把右侧状态徽章和下方的轮次计数挤掉，而不是把卡片名截成「网页…」。 */
+    .acc-name {
+      flex: 0 1 auto;
+      min-width: 4em;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    /* 标题栏副信息（网页问答的轮次计数）：跟着标题一起收缩，不与右侧状态徽章抢位 */
+    .acc-sub {
+      flex: 1 1 auto;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-size: 11px;
+      font-weight: 400;
+      color: var(--text-3);
+    }
+    /* 标题栏图标（2026-09-25）：参考稿 disclosure-trigger 的 icon + label 结构 */
+    .acc-icon { display: inline-flex; flex: 0 0 auto; color: var(--text-3); }
+    .acc-icon svg { display: block; width: 16px; height: 16px; }
+    /* 标题栏右侧的状态徽章（2026-09-25 三轮）：抓取 / 摘要 / 问答的进度与结果**常驻**显示在标题栏——
+       不再占卡片垂直高度，不再 3 秒后自动消失（用户要求「完成后一直显示在标题栏，不论是否折叠或展开」），
+       也不再绝对定位居中悬浮（那样一常驻就永久盖住卡片名，只剩图标能辨认是哪张卡）。
+       三种色调沿用原 Toast：进行中 = 暖色、成功 = 绿、失败 = 红。 */
+    .acc-status {
+      display: inline-flex;
+      align-items: center;
+      flex: 0 1 auto;
+      min-width: 0;
+      max-width: 40%; /* 留出标题与卡片名的可读宽度（状态文案超长时省略号截断，不挤走卡片名） */
+      margin-left: 8px;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 500;
+      line-height: 1.5;
+      background: var(--surface-2);
+      color: var(--text-2);
+    }
+    .acc-status .sb-text {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .acc-status.success { background: var(--ok-bg); color: var(--ok-fg); }
+    .acc-status.error { background: var(--err-bg); color: var(--err-fg); }
+    .acc-status.loading { background: var(--warn-bg); color: var(--warn-fg); }
+    /* 标题栏里的「取消」（2026-09-25 三轮）：从状态徽章内部搬出来、固定在标题栏最右一列。
+       原先是徽章里的一个 inline 元素，徽章宽度随状态字数变化 → 按钮位置一直在动，几乎点不准
+       （用户原话：「不再随着状态的字数不断变化位置以至于几乎无法准确点击」）。
+       现在它右对齐、宽度只由「取消」二字决定 → 位置恒定；点击后文案变「取消中…」也只是向左伸展，
+       右边缘不动，且那时按钮已禁用。 */
+    .acc-cancel {
+      flex: 0 0 auto;
+      margin-left: 6px;
+      padding: 2px 9px;
+      font-family: inherit;
+      font-size: 11px;
+      font-weight: 500;
+      line-height: 1.5;
+      color: var(--text-2);
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: 999px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .acc-cancel:hover { background: var(--surface-2); color: var(--text-1); }
+    .acc-cancel:disabled { opacity: 0.6; cursor: not-allowed; }
+    /* 折叠箭头（2026-09-25 三轮）：唯一作用是「点我切到这张卡」的可点提示，只在「已收起 + 有内容」时可见。
+       展开中的卡不可点（不能手动收起）、无可折叠内容的卡点了也没内容可看 → 两者都不可见，
+       但**始终占位**（用 visibility 而非 display）：否则「取消」按钮的位置会随卡片有没有内容而平移。 */
+    .acc-arrow {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex: 0 0 auto;
+      width: 16px;
+      height: 16px;
+      margin-left: 6px;
+      color: var(--text-3);
+      visibility: hidden;
+    }
+    .acc-arrow svg { display: block; }
+    .section.accordion.has-content > .acc-header.collapsed > .acc-arrow { visibility: visible; }
+    /* 折叠体：这里只放两个**稳态**，高度过渡交给 popup-shell.js 的整卡 FLIP（见该文件说明）。
+       为什么不用 CSS 过渡：内容体高度由 flex 分配决定（展开时 flex:1 吃剩余空间），不是可插值属性；
+       实测把它做成 grid 轨道 0fr↔1fr 同样无效——容器高度本身就由 flex 给，换 class 那一刻轨道即跳终值。 */
+    .acc-body {
+      height: 0;   /* 收起态零高（border-box + 无垂直 padding，不会残留空条） */
+      overflow: hidden;
+      padding: 0 14px;
+      visibility: hidden;  /* 折叠态彻底不可见——杜绝"折叠后仍见下方内容顶部一小段"（子像素/绝对定位残留一律盖掉） */
+      opacity: 0;
+      transition: opacity 0.18s ease;
+    }
+    .acc-body.expanded {
+      height: auto;
+      padding: 4px 14px 14px; /* 展开时顶部留间隙，底部 14px */
+      border-radius: 0;
+      visibility: visible; /* 展开立即可见 */
+      opacity: 1;
+    }
+    /* 展开态内容体：被展开的 frame 里唯一会滚的东西（flex:1 + min-height:0 + overflow:auto）。
+       其他 frame 的标题+控件永远在流内完整可见，与它同在屏上。 */
+    .section.accordion:has(> .acc-body.expanded) > .acc-body.expanded {
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow-y: auto;
+      overflow-x: hidden;
+    }
+    /* 不可折叠控件区（F53 设立；F60 2026-11-24 恢复常显）：网页抓取的按钮区 / AI 摘要的字段选择+生成按钮——
+       与网页问答的输入区同理，不论卡片展开还是收起、有无内容都常驻显示，方便网页内容变化后直接重新抓取
+       和重新总结；单开手风琴自动隐藏的仅是具体内容体（#captureBody 网页预览 / #summaryBody AI 摘要正文）。
+       底 14px 同时兜住「折叠体收起时的卡片底部」与「折叠体展开时其顶部留白」，故折叠体不再叠加顶内边距。 */
+    .acc-static {
+      padding: 4px 14px 14px;
+      background: transparent;
+      border-radius: 0;
+    }
+    #captureBody.expanded, #summaryBody.expanded { padding-top: 0; }
+    /* 摘要生成中的正文占位（F58）：点「生成摘要」后卡片立刻展开，此刻正文区还没有内容，
+       放一行提示避免展开的卡里出现一大片空白（生成成功被摘要正文替换，失败/取消时清空）。 */
+    .summary-pending {
+      font-size: 13px;
+      line-height: 1.7;
+      color: var(--text-3);
+    }
+    /* 网页预览（2026-09-21 并入「网页抓取」卡片；2026-09-23 成为「抓取的网页」折叠体内唯一内容）：
+       顶部细分隔线把预览与上方不可折叠的抓取控件分开（间距 = .acc-static 底 15px + 此处 12px）。 */
+    #previewPane {
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+    }
+    .preview-head {
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+      margin-bottom: 6px;
+    }
+    .preview-title {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-2);
+    }
+    #previewInfo {
+      font-size: 11px;
+      color: var(--text-3);
+      font-weight: 400;
+    }
+
+    /* 抓取三按钮 → 独立 chip（参考稿 segment）：无灰色 track，未选=透明底+细描边，
+       选中=品牌浅底 + 品牌字（去描边）。 */
+    .capture-options {
+      display: flex;
+      gap: 7px;
+    }
+
+    .capture-options .option-btn {
+      flex: 1;
+      justify-content: center;
+      padding: 7px 10px;
+      font-size: 13px;
+      font-weight: 500;
+      background: var(--surface);
+      color: var(--text-2);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .capture-options .option-btn:hover {
+      background: var(--surface-2);
+      color: var(--text-1);
+      border-color: var(--border-strong);
+    }
+    .capture-options .option-btn.selected {
+      background: var(--brand-1);
+      color: var(--brand-ink-soft);
+      border-color: transparent;
+      font-weight: 600;
+    }
+
+    /* 通用次级按钮（生成摘要）：透明底 + 细描边，去灰底（参考稿 ghost/segment 语言） */
+    .option-btn {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 10px 14px;
+      background: transparent;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-btn);
+      cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--text-1);
+      width: 100%;
+      font-family: inherit;
+    }
+
+    .option-btn:hover {
+      background: var(--surface-2);
+      border-color: var(--border-strong);
+    }
+
+    .option-btn:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+    .option-btn:disabled:hover {
+      background: transparent; /* 禁用态本就无背景：hover 也不再浮出白底（否则读作「可用」） */
+      border-color: var(--border);
+    }
+
+    /* 「生成摘要」（2026-09-25 用户反馈）：抓取前 = 无背景（与其他次级按钮一致的幽灵态）；
+       抓取后按钮解禁（summaryBtn.disabled=false）→ 转品牌浅绿底，与「网页抓取」里选中的抓取方式按钮同款配色。 */
+    #summaryBtn:not(:disabled) {
+      background: var(--brand-1);
+      color: var(--brand-ink-soft);
+      border-color: transparent;
+      font-weight: 600;
+    }
+    #summaryBtn:not(:disabled):hover {
+      background: var(--brand-2);
+      border-color: transparent;
+    }
+    #summaryBtn:not(:disabled) .desc {
+      color: var(--brand-ink-soft);
+      opacity: 0.8;
+    }
+    #summaryBtn:not(:disabled):hover .desc {
+      color: var(--brand-ink-soft);
+    }
+
+    .option-btn .icon {
+      font-size: 16px;
+    }
+
+    .option-btn .desc {
+      font-size: 12px;
+      color: var(--text-3);
+    }
+
+    .option-btn:hover .desc {
+      color: var(--text-2);
+    }
+
+    /* ---- F39 字段快捷选择（per-tab）：生成摘要按钮上方（先选字段、再点生成），列出设置页全部字段（仅名称），
+       勾选仅对当前 tab 生效。未勾选=灰色（fill-1），勾选=品牌绿强调（brand-5 底 + ink 字）；
+       flex-wrap 自适应换行（宽度放得下一排放，放不下自动折行）。 ---- */
+    #fieldChips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .field-chip {
+      padding: 4px 10px;
+      font-size: 12px;
+      line-height: 1.4;
+      font-weight: 500;
+      color: var(--text-2);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+      font-family: inherit;
+    }
+    .field-chip:hover {
+      background: var(--surface-2);
+      color: var(--text-1);
+      border-color: var(--border-strong);
+    }
+    /* 勾选态 = 品牌浅底 + 品牌字 + 前置对勾（2026-09-25 用户反馈：外描边环太难看，只留对勾即可） */
+    .field-chip.on {
+      background: var(--brand-1);
+      border-color: transparent;
+      color: var(--brand-ink-soft);
+      font-weight: 600;
+    }
+    .field-chip.on::before {
+      content: "✓ ";
+      font-weight: 700;
+      color: var(--brand-5);
+      margin-right: 2px;
+    }
+    .field-chip.on:hover {
+      background: var(--brand-2);
+      border-color: transparent;
+    }
+    .field-chip.on:active {
+      background: var(--brand-2);
+      border-color: transparent;
+    }
+
+
+    /* 失败详情盒（抓取/摘要）：红色低饱和底 + 细描边，历史行用虚线分隔 */
+    .err-box {
+      margin-top: 8px;
+      font-size: 11px;
+      color: var(--err-fg);
+      background: var(--err-bg);
+      border: 1px solid var(--err-line);
+      border-radius: var(--radius-btn);
+      padding: 8px 10px;
+    }
+    .err-box .err-history {
+      margin-top: 6px;
+      padding-top: 6px;
+      border-top: 1px dashed var(--err-line);
+      font-size: 11px;
+      overflow: visible;
+    }
+    /* 结果链接：保存成功后在顶栏原地替换「保存并生成链接」按钮（打开链接 / 复制链接），
+       不再侵占侧栏底部空间，避免用户移动很远鼠标割裂。 */
+    .result-link {
+      display: none;
+      align-items: center;
+      gap: 4px;
+    }
+    .result-link.show {
+      display: inline-flex;
+    }
+    .result-link a.strip-btn {
+      text-decoration: none;
+    }
+    .result-link .assured {
+      background: var(--brand-5);
+      color: var(--brand-ink);
+    }
+    .acc-actions:has(.result-link.show) #saveBtn {
+      display: none;
+    }
+
+    #bottomBar {
+      display: none !important;
+    }
+
+    /* ---- 网页问答（F37）：消息流（随内容自然撑开）+ 输入区 ---- */
+    /* 不设 max-height/overflow：滚动容器是**展开 frame 的内容体**（#qaBody，2026-09-23 二轮模型），
+       消息区若再自建滚动条就会两级嵌套——长回答被齐腰截断、且滚动条 auto-hide 让「下面还有内容」
+       完全不可见（2026-09-17 用户实测的那类症状）。滚动条只留在卡片这一级，内容永远完整可滚。 */
+    #qaMessages {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 1px 2px;
+    }
+    /* F37（2026-09-19）：整个多轮对话读作「一个共享上下文的 frame」——单外框容纳全部轮次，
+       轮与轮之间用内部分隔线，不再每轮一个独立圆角卡片（用户反馈：独立卡片让人误以为不共享上下文）。 */
+    .qa-conversation {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-card);
+      background: var(--surface);
+      overflow: hidden;
+    }
+    .qa-turn {
+      border-top: 1px solid var(--border);
+    }
+    .qa-turn:first-child {
+      border-top: none;
+    }
+    /* 活动对话（提问进入的那一个）用品牌色描边标记；其余是普通外框，点一下即切过去继续追问 */
+    .qa-conversation { cursor: pointer; }
+    .qa-conversation.active {
+      border-color: var(--brand-5);
+      box-shadow: 0 0 0 1px var(--brand-5);
+    }
+    /* 轮首行 = [勾选框] + 问题文本：不再显示「第 N 轮」，勾选框直接标在问题左侧 */
+    .qa-q {
+      display: flex;
+      align-items: flex-start;
+      gap: 6px;
+      padding: 6px 10px;
+      font-size: 13px;
+      line-height: 1.6;
+      background: var(--brand-1);
+      color: var(--brand-ink-soft);
+      font-weight: 600;
+    }
+    .qa-q input[type="checkbox"] {
+      accent-color: var(--brand-7);
+      margin: 0;
+      flex: 0 0 auto;
+      /* 与首行文字光学对齐（13px × 行高 1.6 ≈ 20.8px） */
+      margin-top: 3px;
+    }
+    .qa-q-text {
+      flex: 1 1 auto;
+      min-width: 0;
+      word-break: break-word;
+    }
+    .qa-a {
+      padding: 10px 12px 12px;
+      font-size: 13px;
+      line-height: 1.6;
+      color: var(--text-1);
+    }
+    /* renderMarkdown 产出的块级元素在气泡里收一点默认外边距 */
+    .qa-a p, .qa-a ul, .qa-a ol, .qa-a pre { margin: 6px 0; }
+    .qa-a blockquote {
+      margin: 8px 0;
+      padding: 8px 12px;
+      border-left: 2px solid var(--brand-7);
+      background: var(--brand-1);
+      color: var(--text-1);
+      border-radius: 0 6px 6px 0;
+      font-size: 13px;
+    }
+    .qa-a h1, .qa-a h2, .qa-a h3, .qa-a h4, .qa-a h5, .qa-a h6 { margin: 10px 0 4px; font-weight: 600; color: var(--text-1); }
+    .qa-a ul, .qa-a ol { padding-left: 18px; }
+    /* 底部问答舱（2026-09-25 二轮）：整张问答卡是 .container（flex 列）里唯一的弹性留白吸收者 →
+       内容不满一屏时被推到最底；输入区就在卡片内部紧随历史之后，两者天然连成一块，
+       中间不会被空白裂开（上一轮「坞独立沉底 + 卡片留在摘要下面」正是那道裂缝的来源）。
+       展开态该卡是 flex:1 1 auto（自己就吃掉剩余空间），auto 外边距自然归 0，与原尺寸模型不冲突。 */
+    #qaSection {
+      margin-top: auto;
+    }
+    /* 问答输入区（2026-09-25 二轮）：并入 #qaSection 卡片内部（历史在上、输入在下）——
+       左右 14px 与卡片内容基准（.acc-static-inner / .acc-body）对齐；
+       不再自带边框/投影/沉底定位：沉底由整张卡的 #qaSection{margin-top:auto} 承担，
+       坞自己的「网页问答」小标题也去掉了（卡片标题栏就在正上方，合并后字样重复）。 */
+    #qaCompose {
+      padding: 4px 14px 14px;
+      background: transparent;
+    }
+    #qaInput {
+      width: 100%;
+      box-sizing: border-box;
+      resize: none;
+      min-height: 44px;
+      max-height: 160px;
+      padding: 9px 12px;
+      font-size: 13px;
+      line-height: 1.5;
+      color: var(--text-1);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      font-family: inherit;
+      outline: none;
+      transition: border-color 0.15s ease;
+      display: block;
+    }
+    #qaInput:focus {
+      border-color: var(--brand-7);
+    }
+    #qaInput::placeholder {
+      color: var(--text-3);
+    }
+    /* 输入坞底部提示行（不再是输入框的下半截：输入框现在自己是个完整圆角盒） */
+    .qa-compose-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-top: 6px;
+    }
+    .qa-hint { font-size: 12px; color: var(--text-3); }
+    /* 勾选轮次超出 worker 的 20 轮上限时转红提示（超出部分分享页不会保留） */
+    .qa-hint-warn { color: var(--err-fg); }
+    .qa-compose-actions { display: flex; gap: 6px; flex: 0 0 auto; }
+    .qa-ghost-btn {
+      padding: 4px 10px;
+      font-size: 12px;
+      color: var(--text-2);
+      background: transparent;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .qa-ghost-btn:hover { background: var(--surface-2); color: var(--text-1); }
+    .qa-send-btn {
+      padding: 4px 14px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--brand-ink);
+      background: var(--brand-5);
+      border: none;
+      border-radius: 6px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      transition: opacity 0.15s ease;
+      box-shadow: 0 1px 2px rgba(23, 107, 75, 0.18);
+    }
+    .qa-send-btn:hover { background: var(--brand-6); }
+    .qa-send-btn:active { background: var(--brand-7); }
+    .qa-send-btn:disabled, .qa-ghost-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+  /* 数据使用说明（F46）：首次使用时的显著披露（Chrome 2026-08-01 起要求「所有数据收集都要显著告知」） */
+  .privacy-notice { position: fixed; inset: 0; background: rgba(20,24,28,.45); z-index: 2147483000; display: flex; align-items: center; justify-content: center; padding: 16px; }
+  .privacy-notice[hidden] { display: none; }
+  .pn-card { background: var(--surface); border-radius: var(--radius-card); padding: 16px; box-shadow: 0 10px 30px rgba(0,0,0,.2); font-size: 13px; color: var(--text-1); max-height: 100%; overflow-y: auto; }
+  .pn-card h3 { margin: 0 0 8px; font-size: 15px; }
+  .pn-card ul { margin: 0 0 10px; padding-left: 18px; }
+  .pn-card li { margin: 5px 0; line-height: 1.6; }
+  .pn-links { margin: 0 0 10px; }
+  .pn-links a { color: var(--brand-7); }
+  #privacyAckBtn { width: 100%; padding: 9px; border: none; border-radius: var(--radius-btn); background: var(--brand-5); color: var(--brand-ink); font-weight: 600; cursor: pointer; font-family: inherit; font-size: 13px; }
+  #privacyAckBtn:hover { background: var(--brand-6); }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="account-strip">
+      <div class="acc-brand">
+        <span class="brand-mark">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z"/>
+            <path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65"/>
+            <path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65"/>
+          </svg>
+        </span>
+        <span id="accountState">未登录</span>
+      </div>
+      <span class="acc-actions">
+        <button id="saveBtn" type="button" class="strip-btn" title="保存当前页到服务器并生成分享链接">保存并生成链接</button>
+        <span class="result-link" id="resultLink">
+          <a id="shareUrl" class="strip-btn primary assured" href="" target="_blank">打开链接</a>
+          <button id="copyLink" class="strip-btn" type="button">复制链接</button>
+        </span>
+        <button id="openLibrary" type="button" class="strip-btn">我的剪辑</button>
+        <button id="openOptions" type="button" class="strip-btn strip-btn-icon" title="设置" aria-label="设置">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
+        </button>
+      </span>
+    </div>
+
+    <!-- 网页抓取（2026-09-23）：抓取方式 + 详细状态**不可折叠**（.acc-static，与网页问答的输入区同理），
+         可折叠的只有「抓取的网页」（预览）。
+         2026-09-25 三轮：标题栏不再是折叠开关——已展开的卡不能手动收起，只在「已收起 + 有内容」时可点
+         （点 = 切过来看预览）；状态徽章常驻在标题栏右侧，「取消」固定在最右一列（不随状态字数移动）。 -->
+    <div class="section accordion" id="captureSection">
+      <div class="acc-header collapsed" id="captureHeader">
+        <span class="acc-title"><span class="acc-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><path d="M7 8h10"/><path d="M7 12h10"/><path d="M7 16h6"/></svg></span><span class="acc-name">网页抓取</span></span>
+        <span class="acc-status" id="captureStatus" style="display:none;"><span id="captureStatusText" class="sb-text"></span></span>
+        <button id="captureCancelBtn" type="button" class="acc-cancel" style="display:none;">取消</button>
+        <span class="acc-arrow" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+        </span>
+      </div>
+      <!-- 不可折叠区：抓取方式 + 失败详情盒（控件永远在手，不随折叠消失）。
+           「包含图片」已移入设置页「抓取设置」（2026-09-24）；状态改为标题栏内的极简 Toast。 -->
+      <div class="acc-static">
+        <div class="capture-options">
+          <button class="option-btn" id="captureFull">完整页面</button>
+          <button class="option-btn" id="captureMain">主要内容</button>
+          <button class="option-btn" id="captureSelection">选中内容</button>
+        </div>
+        <div id="captureProgress" class="err-box" style="display:none;">
+          <div id="captureProgressText">抓取未完成，失败前的处理记录：</div>
+          <div id="captureProgressHistory" class="err-history"></div>
+        </div>
+      </div>
+      <!-- 可折叠区：抓取的网页（预览）——抓取完成后在抓取控件下方显示，随本卡折叠一起收放 -->
+      <div class="acc-body" id="captureBody">
+        <div id="previewPane" style="display:none;">
+          <div class="preview-head">
+            <span class="preview-title">网页预览</span>
+            <span id="previewInfo"></span>
+          </div>
+          <div id="previewWrap" style="width:100%;overflow:visible;background:#fff;">
+            <div id="previewScaler" style="position:relative;overflow:hidden;transform-origin:0 0;">
+              <iframe id="previewFrame" sandbox="allow-same-origin" tabindex="-1"
+                style="display:block;border:none;position:absolute;top:0;left:0;width:1280px;transform-origin:0 0;pointer-events:none;"></iframe>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- AI 摘要（2026-09-23）：字段勾选 + 生成按钮 + 进度/状态**不可折叠**（.acc-static），
+         可折叠的只有「生成的摘要」。
+         2026-09-25 三轮：标题栏不再是折叠开关（同「网页抓取」）——已展开的卡不能手动收起，
+         只在「已收起 + 有内容」时可点（点 = 切过来看摘要）；状态徽章常驻，「取消」固定在最右一列。 -->
+    <div class="section accordion" id="summarySection">
+      <div class="acc-header collapsed" id="summaryHeader">
+        <span class="acc-title"><span class="acc-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/><path d="M5 3v4"/><path d="M19 17v4"/><path d="M3 5h4"/><path d="M17 19h4"/></svg></span><span class="acc-name">AI 摘要</span></span>
+        <span class="acc-status" id="summaryStatus" style="display:none;"><span id="summaryStatusText" class="sb-text"></span></span>
+        <button id="summaryCancelBtn" type="button" class="acc-cancel" style="display:none;">取消</button>
+        <span class="acc-arrow" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+        </span>
+      </div>
+      <!-- 不可折叠区：字段快捷选择 + 生成摘要（先选字段、再点生成） + 进度/状态 -->
+      <div class="acc-static">
+        <!-- F39 字段快捷选择：置于生成按钮之前（先选字段、再点生成，符合点击与认知顺序）；
+             设置页字段的勾选按钮，默认 = 设置页 enabled，仅当前页生效（侧栏按 tabId 缓存） -->
+        <div id="fieldQuick" style="display:none;margin-bottom:12px;">
+          <div id="fieldChips"></div>
+        </div>
+        <button class="option-btn" id="summaryBtn" disabled>
+          <span>生成摘要</span>
+          <span class="desc">AI 总结当前页（需配置 LLM）</span>
+        </button>
+        <div id="summaryProgress" class="err-box" style="display:none;">
+          <div id="summaryProgressText">摘要未生成，失败前的处理记录：</div>
+          <div id="summaryHistory" class="err-history"></div>
+        </div>
+      </div>
+      <!-- 可折叠区：生成的摘要（按字段类型渲染的摘要正文） -->
+      <div class="acc-body" id="summaryBody">
+        <div id="summaryFields" style="font-size:14px;line-height:1.6;color:var(--text-1);overflow:visible;"></div>
+      </div>
+    </div>
+
+    <!-- F37 网页问答：摘要卡片之后的最后一张卡片（标题 + 历史 + 输入框同属一张卡，可折叠）。
+         网页预览已于 2026-09-21 并入上方「网页抓取」卡片，不再单独成栏。
+         2026-09-23：三个 frame 同屏常显（不再随抓取显隐），可折叠的只有历史（输入区不可折叠）。
+         2026-09-25 三轮：标题栏由 <button> 改为 div（不再是折叠开关，也不用再躲「button 不能嵌 button」），
+         状态与「取消」一并搬进标题栏（与抓取/摘要完全一致）；输入区上方那条独立状态栏随之移除。 -->
+    <div class="section accordion" id="qaSection">
+      <div class="acc-header collapsed" id="qaHeader">
+        <span class="acc-title"><span class="acc-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/></svg></span><span class="acc-name">网页问答</span> <span id="qaInfo" class="acc-sub"></span></span>
+        <span class="acc-status" id="qaStatus" style="display:none;"><span id="qaStatusText" class="sb-text"></span></span>
+        <button id="qaCancelBtn" type="button" class="acc-cancel" style="display:none;">取消</button>
+        <span class="acc-arrow" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+        </span>
+      </div>
+      <div class="acc-body" id="qaBody">
+        <div id="qaMessages"></div>
+      </div>
+      <!-- 输入区（2026-09-25 二轮）：与历史同属一张卡内，整卡被 #qaSection 的 margin-top:auto
+           推到侧栏最底 → 「历史在上、输入在下」连成一块「底部问答舱」，中间不再被空白隔开
+           （上一轮坞独立沉底、卡片留在摘要下面，两者之间会裂开一道空白）。
+           坞自己的「网页问答」小标题已去掉——卡片的标题栏就在正上方，合并后字样重复。
+           2026-09-25 三轮：原先在这里的独立状态栏（含「取消」）已搬进卡片标题栏。 -->
+      <div id="qaCompose">
+        <textarea id="qaInput" rows="2" placeholder="针对页面内容提问…（Enter 发送 / Shift+Enter 换行）"></textarea>
+        <div class="qa-compose-foot">
+          <span class="qa-hint" id="qaHint">勾选的问答将随分享上传</span>
+          <span class="qa-compose-actions">
+            <button id="qaNewBtn" type="button" class="qa-ghost-btn" title="开启一个新对话（旧对话保留在页面上，可点回继续追问）">新对话</button>
+            <button id="qaSendBtn" type="button" class="qa-send-btn" disabled>提问</button>
+          </span>
+        </div>
+      </div>
+    </div>
+
+    <div id="bottomBar" style="display:none;"></div>
+
+
+  <!-- 数据使用说明（F46）：首次使用前显著披露数据流向；确认后写 privacyNoticeAck -->
+  <div id="privacyNotice" class="privacy-notice" hidden>
+    <div class="pn-card" role="dialog" aria-modal="true" aria-labelledby="pnTitle">
+      <h3 id="pnTitle">数据使用说明</h3>
+      <ul>
+        <li>抓取的网页内容会上传到<b>你自己配置的分享服务器</b>，用于生成分享链接。</li>
+        <li>生成 AI 摘要 / 网页问答时，页面文本会发送到<b>你自己配置的 AI 服务商</b>；API Key 只存在本机，只发往该端点。</li>
+        <li>抓取只在你点击按钮后发生，只针对当前标签页。</li>
+        <li>扩展<b>没有</b>任何遥测、统计或广告，不出售数据，也不用你的内容训练模型。</li>
+      </ul>
+      <p class="pn-links"><a id="privacyPolicyLink" href="#" target="_blank" rel="noopener">查看完整隐私政策</a></p>
+      <button id="privacyAckBtn" type="button">我已知晓</button>
+    </div>
+  </div>
+
+  <script src="llm-config.js"></script>
+  <script src="llm-prompt.js"></script>
+  <script src="llm-http.js"></script>
+  <script src="llm-parse.js"></script>
+  <script src="llm-api.js"></script>
+  <script src="vendor/overlayscrollbars/overlayscrollbars.browser.es6.min.js"></script>
+  <script src="overlayscrollbars-init.js"></script>
+  <script src="popup-render.js"></script>
+  <script src="popup-core.js"></script>
+  <script src="popup-capture.js"></script>
+  <script src="popup-share.js"></script>
+  <script src="popup-summary.js"></script>
+  <script src="popup-qa.js"></script>
+  <script src="popup-shell.js"></script>
+</body>
+</html>
