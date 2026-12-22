@@ -72,9 +72,10 @@
    *     缺省每次调用现生成一个（仍带合法头，只是少占路由/前缀缓存的便宜）
    * @returns {Promise<string>} 完整回答文本
    *
-   * 回落策略：端点以 400/422 拒绝 stream 参数、或未返回 event-stream、或流为空时，
-   * **且尚未吐出任何 delta**，回落一次非流式 callLLM；用户取消/超时/限流/鉴权错误
-   * 不回落（重试只会翻倍等待）；已吐出 delta 后失败不回落（回落会重复渲染已显示内容）。
+   * 回落策略：端点直接返回 200 JSON 时由 callLLMStream 就地解析（单次请求，不重复计费）；
+   * 端点以 400/422 拒绝 stream 参数、返回非 SSE/非 JSON、或流为空时，**且尚未吐出任何 delta**，
+   * 回落一次非流式 callLLM；用户取消/超时/限流/鉴权错误不回落（重试只会翻倍等待）；
+   * 已吐出 delta 后失败不回落（回落会重复渲染已显示内容）。
    */
   async function chat(config, messages, opts = {}) {
     if (!LLMProviders.isConfigReady(config)) throw new Error('请在设置页配置 LLM');

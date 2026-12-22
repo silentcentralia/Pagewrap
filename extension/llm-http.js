@@ -69,6 +69,7 @@
         const text = await res.text().catch(() => '');
         const err = new Error(`LLM HTTP ${res.status}${text ? ': ' + text.slice(0, 200) : ''}`);
         err.status = res.status; // 供 callStructured 区分「格式被拒」与「限流/鉴权」（消息文本可被端点改写，状态码才是事实）
+        if (text) err.body = text.slice(0, 2000); // 保留更长错误正文供 callStructured 识别非格式类 400/422（避免关键错误码被 200 字截断）
         throw err;
       }
       const data = await res.json();
@@ -91,13 +92,56 @@
     }
   }
 
+  // 非格式类 400/422 错误特征：这些错误与 response_format / json_schema 无关，
+  // 降级重试不可能成功（只会浪费请求并放大等待），更不应污染端点能力记忆（llmCapabilities）。
+  const NON_SCHEMA_4XX_RE = new RegExp(
+    [
+      // 上下文长度 / token 超限 / 请求体过大
+      'context[_\\s-]?length',
+      'maximum\\s+context',
+      'too\\s+many\\s+tokens',
+      'token\\s+limit',
+      'max[_\\s-]?tokens',
+      'payload\\s+too\\s+large',
+      'request\\s+too\\s+large',
+      'context\\s+window',
+      // 内容过滤 / 安全 / 审查策略
+      'content[_\\s-]?filter',
+      'content[_\\s-]?policy',
+      '\\bsafety\\b',
+      '\\bmoderation\\b',
+      '\\bpolicy\\b',
+      // 鉴权 / 计费 / 额度 / 限流
+      'invalid[_\\s-]?api[_\\s-]?key',
+      'insufficient[_\\s-]?(?:quota|balance|credit|funds)',
+      '\\bquota\\b',
+      '\\bbilling\\b',
+      'rate[_\\s-]?limit',
+      'too\\s+many\\s+requests',
+      // 无效模型 / 模型不存在
+      'model[_\\s-]?not[_\\s-]?found',
+      'does\\s+not\\s+exist',
+      'unknown\\s+model',
+      'invalid\\s+model',
+      // 缺失会话头（opencode MissingSessionID）
+      'missing[_\\s-]?session',
+    ].join('|'),
+    'i'
+  );
+
+  function isNonSchemaError(err) {
+    const detail = `${err?.message || ''}\n${err?.body || ''}`;
+    return NON_SCHEMA_4XX_RE.test(detail);
+  }
+
   /**
    * 单次合并调用 + 降级：primary 走 response_format.json_schema（strict）；
-   * 400/422（端点不认识该响应格式——DeepSeek/Qwen 等国产端点不支持 json_schema）→ json_object 重试；
-   * json_object 同样被 400/422 拒 → 纯文本重试（不带 response_format，靠 stripFences + 宽容解析兜底）。
-   * 其余错误码（429 限流 / 401·403 鉴权 / 5xx / 超时 / 网络）不降级：重试只会翻倍等待，且会把端点能力记错。
+   * 400/422（且非上下文超限/安全策略/鉴权配额/无效模型等非格式类错误）→ json_object 重试；
+   * json_object 同样被格式类 400/422 拒 → 纯文本重试（不带 response_format，靠 stripFences + 宽容解析兜底）。
+   * 其余错误码（429 限流 / 401·403 鉴权 / 5xx / 超时 / 网络）及非格式类 400/422 不降级：
+   * 重试只会翻倍等待，且会把端点能力记错。
    *
-   * 端点能力探测：某 base|model 的 json_schema 已被 400 拒绝过（capabilities 记忆）时，
+   * 端点能力探测：某 base|model 的 json_schema 已被格式类 400/422 拒绝过（capabilities 记忆）时，
    * 跳过 json_schema 直接从 json_object 开始（尝试链变为 [json_object, plain] 共 2 种模式）。
    *
    * 每次尝试前调 onStage('llm', {attempt,total,mode,base,model})，降级切换时调
@@ -125,12 +169,12 @@
         return await callLLM(base, key, model, msgs, { responseFormat: fmt, timeoutMs, signal: opts.signal, onFinishReason, sessionId: opts.sessionId, extraBody: opts.extraBody });
       } catch (e) {
         lastErr = e;
-        // 只有「端点以 400/422 明确拒绝该响应格式」才降级重试；超时/网络/取消/5xx 直接抛出。
-        // 429（限流）/401·403（鉴权）/404 等与响应格式无关——重试只会把等待翻倍，且会把端点能力记错：
-        // 曾把一次 429 记成「该端点不支持 json_schema」，此后该端点永久跳过结构化输出（静默降质）。
+        // 只有「端点以 400/422 明确拒绝该响应格式」才降级重试；超时/网络/取消/5xx、
+        // 429/401/403/404 以及非格式类 400/422（上下文超限/安全过滤/配额鉴权/无效模型）直接抛出，
+        // 避免无意义重试以及把非格式错误误记为「该端点不支持 json_schema」（静默降质）。
         const status = e?.status ?? Number((/^LLM HTTP (\d{3})/.exec(e?.message || '') || [])[1]);
-        if (!hardMessages || !(status === 400 || status === 422)) throw e;
-        // json_schema 被端点 400 拒绝 → 记忆端点能力（本会话+本地存储跳过它）
+        if (!hardMessages || !(status === 400 || status === 422) || isNonSchemaError(e)) throw e;
+        // json_schema 被端点格式类 400/422 拒绝 → 记忆端点能力（本会话+本地存储跳过它）
         if (mode === 'json_schema' && caps) LLMConfig.rememberJsonSchemaRejected(base, model, caps);
         if (i + 1 < attempts.length) onStage?.('retry', { from: mode, to: attempts[i + 1].mode, reason: e.message });
       }
@@ -139,8 +183,9 @@
   }
   /**
    * 流式调用（F37 网页问答）：POST stream:true，解析 SSE 分片，逐 delta 回调 onDelta。
-   * 与 callLLM 同款的超时/外部取消/错误分类；端点不返回 event-stream（部分端点忽略
-   * stream 参数直接回完整 JSON）或流为空时抛 err.noStream，由 chat() 回落非流式。
+   * 与 callLLM 同款的超时/外部取消/错误分类；端点忽略 stream 参数直接回 200 JSON 时就地解析
+   * 并回调 onDelta/onFinishReason（避免重复发一次 callLLM 造成双倍计费）；非 SSE 且非 JSON
+   * 或流为空时先释放响应流再抛 err.noStream，由 chat() 回落非流式（不持久化记忆 noStream）。
    */
   async function callLLMStream(base, key, model, messages, opts = {}) {
     const timeoutMs = opts.timeoutMs ?? LLMConfig.DEFAULT_LLM_TIMEOUT_MS;
@@ -164,11 +209,22 @@
         const text = await res.text().catch(() => '');
         const err = new Error(`LLM HTTP ${res.status}${text ? ': ' + text.slice(0, 200) : ''}`);
         err.status = res.status;
+        if (text) err.body = text.slice(0, 2000);
         throw err;
       }
-      // 端点忽略 stream 参数回整包 JSON → 标记回落，不在这里做二次解析
+      // 端点忽略 stream 参数回 200 整包 JSON → 直接就地解析返回，省掉一次重复请求与双倍计费
       const ctype = String(res.headers?.get?.('content-type') || '');
+      if (/json/i.test(ctype)) {
+        const data = await res.json();
+        const choice = data?.choices?.[0];
+        const content = choice?.message?.content;
+        if (typeof content !== 'string') throw new Error('LLM 响应缺少 content');
+        opts.onDelta?.(content, content);
+        opts.onFinishReason?.(choice.finish_reason);
+        return content;
+      }
       if (!res.body || !/event-stream/i.test(ctype)) {
+        try { res.body?.cancel?.()?.catch?.(() => {}); } catch { /* ignore */ }
         const err = new Error('端点未返回 SSE 流');
         err.noStream = true;
         throw err;
@@ -222,6 +278,7 @@
     isOpencodeEndpoint,
     newSessionId,
     chatHeaders,
+    isNonSchemaError,
     callLLM,
     callStructured,
     callLLMStream,

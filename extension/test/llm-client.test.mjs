@@ -923,13 +923,13 @@ test('F38 chat: 流式与其非流式回落共用会话 id；调用方给的 id 
     let n = 0;
     env.window.fetch = async (url, init) => {
       seen.push(init.headers['x-opencode-session']);
-      // 第一次：端点忽略 stream 参数回整包 JSON（无 event-stream）→ chat 回落非流式
-      if (++n === 1) return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({ choices: [{ message: { content: '整包' } }] }) };
+      // 第一次：返回既非 event-stream 也非 JSON 的响应 → chat 回落非流式
+      if (++n === 1) return { ok: true, status: 200, headers: { get: () => 'text/plain' }, body: { cancel: async () => {} } };
       return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: '回答' } }] }) };
     };
     const answer = await C.chat(OPENCODE_CFG, [{ role: 'user', content: '问题' }], { sessionId, onDelta: () => {} });
     assert.equal(answer, '回答', '回落非流式仍拿到回答');
-    assert.equal(seen.length, 2, '未返回 event-stream → 回落一次非流式');
+    assert.equal(seen.length, 2, '未返回 event-stream/JSON → 回落一次非流式');
     assert.equal(new Set(seen).size, 1, '流式请求与它的回落请求共用会话 id');
     if (sessionId) assert.equal(seen[0], sessionId, '调用方给的会话 id 原样上行（同一对话各轮一致）');
     else assert.ok(seen[0], '未传 sessionId 也要带一个——缺头是硬 400');
@@ -1093,4 +1093,214 @@ test('chat 联网搜索 400 自动降级（去掉联网参数重试一次），s
   assert.ok(chatBodies[0].tools, '第一次请求带联网工具');
   assert.equal(chatBodies[1].tools, undefined, '第二次降级去掉联网工具');
   assert.equal(chatBodies[1].temperature, 0.3, '降级仍保留用户自定义 extraBody');
+});
+
+// ---- L-01：callLLMStream 200 JSON 就地解析（单次请求、不记忆 noStream）+ 非 SSE/JSON 取消流 ----
+test('L-01 callLLMStream: 200 application/json 单次请求就地解析、回调 onDelta/onFinishReason 且不持久化 noStream', async () => {
+  const env = makeEnv({});
+  const C = loadClient(env);
+  const requests = [];
+  env.window.fetch = async (url, init) => {
+    requests.push(JSON.parse(init.body));
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'application/json; charset=utf-8' : null) },
+      json: async () => ({ choices: [{ message: { content: '整包JSON回答' }, finish_reason: 'stop' }] }),
+    };
+  };
+  const deltas = [];
+  let finish = '';
+  const ans1 = await C.chat(CFG, [{ role: 'user', content: 'hi' }], {
+    onDelta: (frag, full) => deltas.push([frag, full]),
+    onFinishReason: (r) => { finish = r; },
+  });
+  assert.equal(ans1, '整包JSON回答', '直接返回 JSON content');
+  assert.equal(requests.length, 1, '只发 1 次请求（不再二次调用 callLLM 造成双倍计费）');
+  assert.equal(requests[0].stream, true, '首次请求带 stream:true');
+  jsonEq(deltas, [['整包JSON回答', '整包JSON回答']], 'onDelta(content, content) 被回调一次');
+  assert.equal(finish, 'stop', 'finish_reason 透传');
+  assert.equal(env.storageMap.get('llmCapabilities'), undefined, '严格不记忆/持久化 noStream');
+
+  // 第二次调用同样发 stream:true（不缓存 noStream），仍单次完成
+  const ans2 = await C.chat(CFG, [{ role: 'user', content: 'hi again' }], { onDelta: () => {} });
+  assert.equal(ans2, '整包JSON回答');
+  assert.equal(requests.length, 2, '第二次调用也只发 1 次请求');
+  assert.equal(requests[1].stream, true, '未记忆 noStream，仍尝试 stream:true');
+  assert.equal(env.storageMap.get('llmCapabilities'), undefined, 'storage 中仍无任何 noStream 记忆');
+});
+
+test('L-01 callLLMStream: 200 非 SSE 且非 JSON → 先 cancel body 再抛 noStream 回落非流式', async () => {
+  const env = makeEnv({});
+  const C = loadClient(env);
+  let cancelled = false;
+  let calls = 0;
+  env.window.fetch = async () => {
+    calls++;
+    if (calls === 1) {
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'text/plain' },
+        body: {
+          cancel() {
+            cancelled = true;
+            return Promise.reject(new Error('ignore cancel error'));
+          },
+        },
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: { get: () => 'application/json' },
+      json: async () => ({ choices: [{ message: { content: '非流式兜底' }, finish_reason: 'stop' }] }),
+    };
+  };
+  const ans = await C.chat(CFG, [{ role: 'user', content: 'q' }], { onDelta: () => {} });
+  assert.equal(cancelled, true, '抛 noStream 前显式调用 res.body.cancel() 释放连接');
+  assert.equal(ans, '非流式兜底');
+  assert.equal(calls, 2, '非 SSE 且非 JSON 才回落 callLLM');
+  assert.equal(env.storageMap.get('llmCapabilities'), undefined, '不记忆 noStream');
+});
+
+// ---- L-02：callStructured 选择性 400/422 降级（非格式类 400/422 立即抛出且不污染 llmCapabilities）----
+test('L-02 callStructured: 非格式类 400/422（上下文超限/安全过滤/配额鉴权/无效模型）不降级、不污染 llmCapabilities', async () => {
+  const nonSchemaBodies = [
+    '{"error":{"code":"context_length_exceeded","message":"This model maximum context length is 8192 tokens"}}',
+    'Request has too many tokens (exceeds token limit)',
+    'Invalid parameter: max_tokens exceeds limit',
+    'payload too large',
+    '{"error":{"code":"content_filter","message":"Blocked by safety policy"}}',
+    'Rejected by moderation system',
+    '{"error":{"code":"invalid_api_key","message":"Incorrect API key"}}',
+    '{"error":{"code":"insufficient_quota","message":"You exceeded your current quota, please check billing"}}',
+    '{"error":{"code":"rate_limit_exceeded"}}',
+    '{"error":{"code":"model_not_found","message":"The model gpt-99 does not exist"}}',
+    // 超过 200 字符截断阈值后才出现关键错误码 → 通过 err.body 仍能准确识别
+    'x'.repeat(260) + ' context_length_exceeded',
+  ];
+  for (const status of [400, 422]) {
+    for (const errBody of nonSchemaBodies) {
+      const env = makeEnv({});
+      const C = loadClient(env);
+      const modes = [];
+      env.window.fetch = async (url, init) => {
+        const b = JSON.parse(init.body);
+        modes.push(b.response_format ? b.response_format.type : 'none');
+        return { ok: false, status, json: async () => ({}), text: async () => errBody };
+      };
+      await assert.rejects(() => C.summarize(CFG, 'text'), new RegExp(`LLM HTTP ${status}`));
+      assert.equal(modes.length, 1, `HTTP ${status} (${errBody.slice(0, 40)}) 不应降级重试`);
+      assert.equal(env.storageMap.get('llmCapabilities'), undefined, `HTTP ${status} (${errBody.slice(0, 40)}) 不得污染 llmCapabilities`);
+    }
+  }
+});
+
+test('L-02 callStructured: response_format / json_schema 400/422 仍正常降级并记忆能力', async () => {
+  for (const [status, errText] of [
+    [400, '{"error":{"message":"Invalid parameter: response_format type json_schema is not supported"}}'],
+    [422, '{"detail":"response_format.json_schema is not supported for this endpoint"}'],
+  ]) {
+    const env = makeEnv({});
+    const C = loadClient(env);
+    const modes = [];
+    env.window.fetch = async (url, init) => {
+      const b = JSON.parse(init.body);
+      modes.push(b.response_format ? b.response_format.type : 'none');
+      if (b.response_format?.type === 'json_schema') {
+        return { ok: false, status, json: async () => ({}), text: async () => errText };
+      }
+      return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: JSON.stringify({ summary: 'S', outline: '## T', key_points: ['a'] }) } }] }) };
+    };
+    const r = await C.summarize(CFG, 'text');
+    assert.equal(r.fields.summary, 'S');
+    jsonEq(modes, ['json_schema', 'json_object'], `HTTP ${status} 格式拒绝正常降级`);
+    assert.equal(env.storageMap.get('llmCapabilities')['https://llm.test/v1|gpt-4o-mini'], true, `HTTP ${status} 格式拒绝记忆端点能力`);
+  }
+});
+
+// ---- L-03：buildCombinedPrompt / combinedMessages 静态指令在前、动态内容在后（KV 前缀缓存友好）----
+test('L-03 buildCombinedPrompt & combinedMessages: 静态指令与 JSON shape 在前，动态锚点与页面内容在后，两页共享长静态前缀', () => {
+  const env = makeEnv({});
+  const C = loadClient(env);
+  const enabled = Object.entries(C.DEFAULT_FIELDS).map(([key, f]) => ({ key, ...f }));
+  const schema = C.buildCombinedSchema(enabled);
+
+  const p1 = C.buildCombinedPrompt(
+    enabled,
+    'PAGE_ALPHA_CONTENT_111',
+    [{ id: 'ws-anc-0', level: 2, text: 'Alpha Section' }],
+    [{ id: 'ws-par-0', text: 'Alpha first paragraph' }]
+  );
+  const p2 = C.buildCombinedPrompt(
+    enabled,
+    'PAGE_BETA_CONTENT_222',
+    [{ id: 'ws-anc-9', level: 2, text: 'Beta Section' }],
+    [{ id: 'ws-par-9', text: 'Beta first paragraph' }]
+  );
+
+  // 静态字段要求位于动态锚点与页面内容之前
+  const idxFields = p1.indexOf('字段要求');
+  const idxOutlineRule = p1.indexOf('Outline the main content of the page in Markdown.');
+  const idxHeadingsBlock = p1.indexOf('- ws-anc-0 | h2 | Alpha Section');
+  const idxParasBlock = p1.indexOf('- ws-par-0 | Alpha first paragraph');
+  const idxPageContent = p1.indexOf('页面内容：\nPAGE_ALPHA_CONTENT_111');
+  assert.ok(idxFields >= 0 && idxOutlineRule > idxFields, '字段要求与大纲规则在静态前缀内');
+  assert.ok(idxOutlineRule < idxHeadingsBlock, '静态指令在动态标题锚点之前');
+  assert.ok(idxHeadingsBlock < idxParasBlock, '标题锚点在段落锚点之前');
+  assert.ok(idxParasBlock < idxPageContent, '动态锚点在页面正文之前（所有动态内容集中在末尾）');
+
+  // 两个完全不同的页面共享完全一致的长静态前缀（至少覆盖到动态锚点区起点）
+  const dynamicStart = p1.indexOf('\n\nHeading anchors (format: id | level | heading text):\n- ws-anc-0');
+  assert.ok(dynamicStart > 1500, `静态前缀足够长以触发 KV 缓存（实际 ${dynamicStart} 字符）`);
+  assert.equal(p1.slice(0, dynamicStart), p2.slice(0, dynamicStart), '不同页面共享逐字一致的静态前缀');
+
+  // combinedMessages 同样把 Output JSON shape（及 hard 规则）放进静态前缀
+  const m1 = env.window.LLMPrompt.combinedMessages(
+    enabled, 'PAGE_ALPHA_CONTENT_111', schema, false,
+    [{ id: 'ws-anc-0', level: 2, text: 'Alpha Section' }],
+    [{ id: 'ws-par-0', text: 'Alpha first paragraph' }]
+  );
+  const m2 = env.window.LLMPrompt.combinedMessages(
+    enabled, 'PAGE_BETA_CONTENT_222', schema, false,
+    [{ id: 'ws-anc-9', level: 2, text: 'Beta Section' }],
+    [{ id: 'ws-par-9', text: 'Beta first paragraph' }]
+  );
+  const u1 = m1[1].content, u2 = m2[1].content;
+  const shapeIdx = u1.indexOf('Output JSON shape:');
+  const dynIdx = u1.indexOf('\n\nHeading anchors (format: id | level | heading text):\n- ws-anc-0');
+  assert.ok(shapeIdx > 0 && shapeIdx < dynIdx, 'Output JSON shape 位于动态内容之前');
+  assert.equal(u1.slice(0, dynIdx), u2.slice(0, dynIdx), 'combinedMessages 含 schema 的完整静态前缀在两页间逐字一致');
+});
+
+// ---- L-05：stripFences 防止 O(n^3) 正则回溯 ----
+test('L-05 stripFences: 未闭合超长空白围栏 O(1) 返回（<50ms），正常围栏正确剥离', () => {
+  const env = makeEnv({});
+  loadClient(env);
+  const { stripFences } = env.window.LLMParse;
+
+  // 恶意外观输入：未闭合 ```json\n + 2000 空格 + x（旧正则在此触发 O(n^3) 回溯卡死）
+  const unclosed = '```json\n' + ' '.repeat(2000) + 'x';
+  const t0 = performance.now();
+  const outUnclosed = stripFences(unclosed);
+  const dtUnclosed = performance.now() - t0;
+  assert.ok(dtUnclosed < 50, `未闭合围栏应在 <50ms 内返回（实际 ${dtUnclosed.toFixed(2)}ms）`);
+  assert.equal(outUnclosed, unclosed, '未闭合围栏原样返回（trim 后）');
+
+  // 闭合但含大量空白的围栏也保持 O(n) 瞬时完成
+  const closedSpaces = '```json\n' + ' '.repeat(2000) + 'x\n```';
+  const t1 = performance.now();
+  const outClosed = stripFences(closedSpaces);
+  const dtClosed = performance.now() - t1;
+  assert.ok(dtClosed < 50, `含大量空白的闭合围栏也应在 <50ms 内完成（实际 ${dtClosed.toFixed(2)}ms）`);
+  assert.equal(outClosed, 'x');
+
+  // 常规与边界用例
+  assert.equal(stripFences('```json\n{"a":1}\n```'), '{"a":1}');
+  assert.equal(stripFences('```JSON\n{"a":1}\n```'), '{"a":1}');
+  assert.equal(stripFences('```json{"a":1}```'), '{"a":1}');
+  assert.equal(stripFences('```\nplain text\n```'), 'plain text');
+  assert.equal(stripFences('```'), '```', '长度不足 6 的纯反引号不误切');
+  assert.equal(stripFences('``````'), '', '空围栏返回空串');
 });

@@ -131,30 +131,61 @@
     quote_list: '引用列表（{quote,reason} 数组）', markdown: 'Markdown 文本', text: '纯文本',
   };
 
+  const HEADINGS_DEFERRED_REF = '(see "Heading anchors" below)';
+  const PARAGRAPHS_DEFERRED_REF = '(see "Paragraph anchors" below)';
+
   /**
-   * 合并 prompt：全文内容注入一次 + 每字段一条指令（指令来自字段 prompt 去掉 {{content}}；
-   * 含 {{headings}}/{{paragraphs}} 的字段先注入锚点清单——须在去 {{content}} 之前做，互不干扰）。
-   * 返回一个 user 消息；最终输出必须是 JSON 对象（键 = 字段 key）。
+   * 拆分合并 prompt 的静态前缀与动态尾部（KV 前缀缓存友好）：
+   * - staticPart：输出规则 + 全部字段静态指令（去掉 {{content}}；含 {{headings}}/{{paragraphs}}
+   *   的字段保留对下方锚点清单的静态引用，使不同页面共享完全一致的长静态前缀）。
+   * - dynamicPart：动态标题/段落锚点清单（仅在字段使用了对应占位符时注入）+ 页面正文。
    */
-  function buildCombinedPrompt(enabled, content, headings, paragraphs) {
+  function buildCombinedPromptParts(enabled, content, headings, paragraphs) {
     const lines = [];
+    let hasHeadings = false;
+    let hasParagraphs = false;
     for (const f of enabled) {
       const hint = OUTPUT_TYPE_HINT[f.outputType] || f.outputType;
-      const instruction = stripContentPlaceholder(applyParagraphsPlaceholder(applyHeadingsPlaceholder(f.prompt, headings), paragraphs)) || `生成「${f.label}」字段内容`;
+      let p = String(f.prompt || '');
+      if (p.includes('{{headings}}')) {
+        hasHeadings = true;
+        p = p.replaceAll('{{headings}}', HEADINGS_DEFERRED_REF);
+      }
+      if (p.includes('{{paragraphs}}')) {
+        hasParagraphs = true;
+        p = p.replaceAll('{{paragraphs}}', PARAGRAPHS_DEFERRED_REF);
+      }
+      const instruction = stripContentPlaceholder(p) || `生成「${f.label}」字段内容`;
       lines.push(`- ${f.key}（${f.label}，${hint}）：${instruction}`);
     }
-    return [
+    const staticPart = [
       '根据下面的页面内容，生成一个 JSON 对象作为最终输出。对象的每个键对应一个字段，键名与值必须严格匹配字段要求。',
-      '',
-      '页面内容：',
-      content,
       '',
       '字段要求（下面列出的每一个字段都必须作为键出现并填写真实、非空的内容——即使某些字段是结构化数据如大纲，也绝不能因为它们的结构大而省略或清空文本类字段）：',
       lines.join('\n'),
     ].join('\n');
+
+    const dynamicBlocks = [];
+    if (hasHeadings) {
+      dynamicBlocks.push(`Heading anchors (format: id | level | heading text):\n${buildHeadingsBlock(headings)}`);
+    }
+    if (hasParagraphs) {
+      dynamicBlocks.push(`Paragraph anchors (format: id | first characters of the paragraph):\n${buildParagraphBlock(paragraphs)}`);
+    }
+    dynamicBlocks.push(`页面内容：\n${content}`);
+    return { staticPart, dynamicPart: dynamicBlocks.join('\n\n') };
   }
 
-  // 合并调用用一条 system prompt（混合文本改写 + 结构化抽取），并在 user 里带完整 JSON shape。
+  /**
+   * 合并 prompt：静态指令在前、动态锚点清单与页面全文在后（利于服务端 KV 前缀缓存命中）。
+   * 返回一个 user 消息；最终输出必须是 JSON 对象（键 = 字段 key）。
+   */
+  function buildCombinedPrompt(enabled, content, headings, paragraphs) {
+    const { staticPart, dynamicPart } = buildCombinedPromptParts(enabled, content, headings, paragraphs);
+    return `${staticPart}\n\n${dynamicPart}`;
+  }
+
+  // 合并调用用一条 system prompt（混合文本改写 + 结构化抽取），并在 user 静态前缀末尾带完整 JSON shape。
   // 字符串字段的"不复述原文/不回声字段名"约束也写进 system（worker 时期 Bug 2 教训）。
   const SYSTEM_COMBINED =
     'You are an assistant that extracts or rewrites content from the given text into a JSON object. ' +
@@ -166,8 +197,10 @@
     'No markdown fences, no explanation, no surrounding text.';
 
   function combinedMessages(enabled, content, schema, hard, headings, paragraphs) {
-    let user = `${buildCombinedPrompt(enabled, content, headings, paragraphs)}\n\nOutput JSON shape: ${JSON.stringify(schema)}`;
-    if (hard) user += '\n\n只输出一个符合上述 JSON shape 的 JSON 值本身，不要 markdown、不要解释、不要任何多余文字。';
+    const { staticPart, dynamicPart } = buildCombinedPromptParts(enabled, content, headings, paragraphs);
+    const staticBlocks = [staticPart, `Output JSON shape: ${JSON.stringify(schema)}`];
+    if (hard) staticBlocks.push('只输出一个符合上述 JSON shape 的 JSON 值本身，不要 markdown、不要解释、不要任何多余文字。');
+    const user = `${staticBlocks.join('\n\n')}\n\n${dynamicPart}`;
     return [
       { role: 'system', content: SYSTEM_COMBINED },
       { role: 'user', content: user },

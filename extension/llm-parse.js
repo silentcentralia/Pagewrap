@@ -11,8 +11,9 @@
   // ---- 响应解析（移植 worker llm.js：stripFences/jsonToReadable/unwrap/validate）----
   function stripFences(raw) {
     const t = String(raw || '').trim();
-    const m = t.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/);
-    return m ? m[1].trim() : t;
+    if (t.length < 6 || !t.startsWith('```') || !t.endsWith('```')) return t;
+    const body = t.slice(3, -3);
+    return body.replace(/^json(?=\s|$|[{[])/i, '').trim();
   }
 
   /**
