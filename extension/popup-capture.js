@@ -16,10 +16,12 @@
 // 抓取是纯本地提取，不依赖服务器/登录配置（F29 起不再检测 serverUrl）。
 // F57：本次抓取（及其进度、状态、结果）归属于**发起时面板展示的 tab**（ownerTabId）——
 // 用户中途切走后，结果归档回那个 tab，绝不写进当前展示的别人面板。
-async function capturePage(mode) {
+async function capturePage(mode, opts = {}) {
   const config = configCache || await loadConfig();
   const ownerTabId = panelTabId; // 单 tab 模式（popup）恒为 null：不做归属判断
+  if (isTabBusy('capture', ownerTabId)) return null;
 
+  setTabBusy('capture', ownerTabId, true);
   showCaptureStatus('正在抓取页面...', 'loading', ownerTabId);
   setShareResult(ownerTabId, null); // 重新抓取：收起旧结果（底栏只在有分享结果时显示）
   applyCaptureSelection(mode, ownerTabId); // 点击即显示该抓取方式的选中态
@@ -34,7 +36,7 @@ async function capturePage(mode) {
       appendCaptureHistory(msg, ownerTabId);
       finalizeCaptureProgress(msg, { failed: true }, ownerTabId);
       showCaptureStatus(msg, 'error', ownerTabId);
-      return;
+      return null;
     }
     setCaptureTabId(ownerTabId, tab.id); // 「取消」向这个 tab 的 content script 发 captureAbort（按 tab 归属）
 
@@ -55,13 +57,14 @@ async function capturePage(mode) {
       finalizeCaptureProgress(msg, { failed: true }, ownerTabId);
       showCaptureStatus(msg, 'error', ownerTabId);
       setCaptureTabId(ownerTabId, null);
-      return;
+      return null;
     }
 
     // 抓取完成：先落「消息/进度/取消」的归属，再决定渲染还是归档——
     // response.data 带上 ownerTabId 章，后续摘要/问答/保存都以它为准判定归属。
     const data = response.data;
     data.ownerTabId = ownerTabId;
+    data.mode = mode; // 供 saveShare 判断 full 模式走"拼外壳 + wrapped"，归档路径同样保留
     setCaptureTabId(ownerTabId, null);
     const doneText = '抓取完成 · 用时 ' + fmtMs(captureProg.elapsed(ownerTabId));
     appendCaptureHistory(doneText, ownerTabId);
@@ -72,14 +75,14 @@ async function capturePage(mode) {
       // 用户已切到别的 tab：结果归回发起页的内容槽位（切回时由 sidepanel 恢复渲染），
       // 不碰当前面板的 currentCapture / 预览 / 按钮。
       if (typeof archiveCaptureToOrigin === 'function') archiveCaptureToOrigin(ownerTabId, data, doneText);
-      return;
+      return data;
     }
 
     // 填充渲染缩略预览（整体缩放，见 fitPreview）并启用保存与摘要
     // 视图渲染统一走 showCapturedContent（sidepanel 切页恢复也复用它，避免重复渲染逻辑）
-    currentCapture = data; // 已含 ownerTabId 章
-    currentCapture.mode = mode; // 供 saveShare 判断 full 模式走"拼外壳 + wrapped"
-    showCapturedContent();
+    currentCapture = data; // 已含 ownerTabId 与 mode 章
+    showCapturedContent({ autoExpand: opts.autoExpand !== false });
+    return data;
   } catch (error) {
     console.error('Capture error:', error);
     const msg = captureErrorText(error);
@@ -87,6 +90,9 @@ async function capturePage(mode) {
     finalizeCaptureProgress(msg, { failed: true }, ownerTabId);
     showCaptureStatus(msg, 'error', ownerTabId);
     setCaptureTabId(ownerTabId, null);
+    return null;
+  } finally {
+    setTabBusy('capture', ownerTabId, false);
   }
 }
 
@@ -96,7 +102,7 @@ const CAPTURE_MODE_LABEL = { full: '完整页面', main: '主内容', selection:
 
 // 渲染 currentCapture 到面板：填预览 svg/doc（注入原站 base 防侧栏 base 污染）、开保存/摘要按钮、
 // 显示摘要栏并渲染 currentSummary（若有）。capturePage 成功与 sidepanel 切页恢复共用，保证两条路径渲染一致。
-function showCapturedContent() {
+function showCapturedContent(opts = {}) {
   if (!window.currentCapture) return;
   const c = window.currentCapture;
   if (c.mode) applyCaptureSelection(c.mode); // 恢复对应抓取按钮的选中态（正常抓取与侧栏切页恢复共用）  // srcdoc iframe 的 base URL 继承侧栏页（chrome-extension://<id>/sidepanel.html）：抓取内容里的
@@ -138,7 +144,7 @@ function showCapturedContent() {
   // 抓取完成 → 「抓取的网页」可折叠（箭头出现）并自动展开为唯一展开项（其他 frame 收起）。
   // 放在末尾：本函数前面的 renderQaTurns 可能（切页恢复有历史时）展开问答，最终以抓取 frame 为准。
   setFrameCollapsible(captureHeader, true);
-  expandFrame(captureHeader);
+  if (opts.autoExpand !== false) expandFrame(captureHeader);
 }
 
 // 抓取开始：清空上轮历史、启动"已等待 Ns"计时、显示「取消」按钮（在状态栏内）；失败详情盒默认隐藏

@@ -33,6 +33,8 @@ function renderAuthUI() {
 }
 
 document.addEventListener('DOMContentLoaded', async () => {
+  initSettingsTabs();
+  initAboutSection();
   configCache = await loadConfig();
   if (configCache.serverUrl) serverUrlInput.value = configCache.serverUrl;
   if (configCache.extractionMethod) extractionMethodSelect.value = configCache.extractionMethod;
@@ -40,6 +42,55 @@ document.addEventListener('DOMContentLoaded', async () => {
   renderAuthUI();
   initPrivacySection();
 });
+
+// ---- 左侧分页导航（服务器与账户 / AI 提供商 / 抓取与摘要 / 隐私与关于）----
+const navButtons = [...document.querySelectorAll('.options-nav [data-tab]')];
+const tabPanels = [...document.querySelectorAll('.tab-panel[data-panel]')];
+
+function switchSettingsTab(tabId) {
+  const valid = tabPanels.some((p) => p.dataset.panel === tabId);
+  const target = valid ? tabId : 'server';
+  for (const btn of navButtons) {
+    const on = btn.dataset.tab === target;
+    btn.classList.toggle('active', on);
+    btn.setAttribute('aria-selected', on ? 'true' : 'false');
+  }
+  for (const panel of tabPanels) {
+    const on = panel.dataset.panel === target;
+    panel.classList.toggle('active', on);
+    panel.hidden = !on;
+  }
+  // 切到「抓取与摘要」时重算提示词框自适应高度（隐藏状态下 scrollHeight 为 0）
+  if (target === 'capture') {
+    document.querySelectorAll('.field-prompt').forEach(autoGrowPrompt);
+  }
+}
+
+function initSettingsTabs() {
+  for (const btn of navButtons) {
+    btn.addEventListener('click', () => switchSettingsTab(btn.dataset.tab));
+  }
+  const hashTab = (window.location && window.location.hash || '').replace(/^#/, '');
+  if (hashTab) switchSettingsTab(hashTab);
+}
+
+// ---- 关于本插件（GitHub 地址与 manifest 版本号；链接在 JS 侧赋值以符合无远程引用静态守卫）----
+const GITHUB_REPO_URL = 'https://github.com/silentcentralia/Pagewrap';
+const aboutVersionEl = document.getElementById('aboutVersion');
+const aboutGithubLinkEl = document.getElementById('aboutGithubLink');
+
+function initAboutSection() {
+  let ver = '1.1.0';
+  try {
+    const m = chrome && chrome.runtime && typeof chrome.runtime.getManifest === 'function' ? chrome.runtime.getManifest() : null;
+    if (m && m.version) ver = m.version;
+  } catch (_) {}
+  if (aboutVersionEl) aboutVersionEl.textContent = 'v' + ver;
+  if (aboutGithubLinkEl) {
+    aboutGithubLinkEl.href = GITHUB_REPO_URL;
+    aboutGithubLinkEl.textContent = GITHUB_REPO_URL;
+  }
+}
 
 // 提取算法即时保存（不改服务器设置）
 extractionMethodSelect.addEventListener('change', async () => {
@@ -62,7 +113,7 @@ document.getElementById('saveConfig').addEventListener('click', async () => {
   }
   await chrome.storage.local.set({ serverUrl });
   configCache = null; configCache = await loadConfig();
-  showStatus(serverUrl ? '设置已保存' : '设置已保存（将使用默认服务器 ' + DEFAULT_SERVER_URL + '）', 'success');
+  showStatus(serverUrl ? '设置已保存' : '已清除自定义服务器地址（登录与分享上传前请填写自己部署的服务域名）', 'success');
 });
 
 document.getElementById('loginBtn').addEventListener('click', async () => {
@@ -131,10 +182,28 @@ const FIELD_KEY_BASE = {
   markdown: "markdown", text: "text",
 };
 let fieldsCache = {}; // {key: {label,prompt,outputType,enabled}}
+let llmProfiles = []; // 多平台配置数组
+let llmActiveProfileId = '';
+let llmModelsDevList = []; // 最近一次同步的 models.dev 参考模型列表
 
+const llmProfilesBar = document.getElementById('llmProfilesBar');
+const llmPresetSelect = document.getElementById('llmPresetSelect');
+const llmAddProfileBtn = document.getElementById('llmAddProfileBtn');
+const llmProfileNameInput = document.getElementById('llmProfileName');
+const llmProviderPresetSelect = document.getElementById('llmProviderPreset');
+const llmDeleteProfileBtn = document.getElementById('llmDeleteProfileBtn');
 const llmApiBaseInput = document.getElementById('llmApiBase');
 const llmModelInput = document.getElementById('llmModel');
+const llmModelListEl = document.getElementById('llmModelList');
+const llmModelSelect = document.getElementById('llmModelSelect');
+const llmFetchModelsBtn = document.getElementById('llmFetchModelsBtn');
+const llmSyncModelsDevBtn = document.getElementById('llmSyncModelsDevBtn');
+const llmModelsStatus = document.getElementById('llmModelsStatus');
 const llmApiKeyInput = document.getElementById('llmApiKey');
+const llmWebSearchInput = document.getElementById('llmWebSearch');
+const llmWebSearchHint = document.getElementById('llmWebSearchHint');
+const llmExtraBodyInput = document.getElementById('llmExtraBody');
+const llmExtraBodyHint = document.getElementById('llmExtraBodyHint');
 const llmSaveStatus = document.getElementById('llmSaveStatus');
 let saveTimer = null;
 
@@ -266,16 +335,166 @@ function moveField(key, dir) {
   fieldsCache = reordered; renderFieldEditor(); scheduleSave();
 }
 
+// ---- 多提供商配置渲染与交互 ----
+function populatePresetSelects() {
+  const presets = (window.LLMClient && window.LLMClient.PROVIDERS) || [];
+  for (const sel of [llmPresetSelect, llmProviderPresetSelect]) {
+    if (!sel) continue;
+    sel.innerHTML = '';
+    for (const p of presets) {
+      const o = document.createElement('option');
+      o.value = p.id;
+      o.textContent = p.name;
+      sel.appendChild(o);
+    }
+  }
+}
+
+function getActiveProfile() {
+  if (!llmProfiles.length) {
+    const def = LLMClient.createProfile('custom', { id: 'default', name: '默认配置' });
+    llmProfiles = [def];
+    llmActiveProfileId = def.id;
+  }
+  return llmProfiles.find((p) => p.id === llmActiveProfileId) || llmProfiles[0];
+}
+
+function updateWebSearchHintFor(profile) {
+  if (!llmWebSearchHint) return;
+  const info = LLMClient.webSearchPayloadFor({
+    providerId: profile.presetId,
+    apiBase: profile.apiBase,
+  });
+  llmWebSearchHint.textContent = info.hint || '';
+}
+
+function validateExtraBodyHint(raw) {
+  if (!llmExtraBodyHint) return true;
+  const s = String(raw || '').trim();
+  if (!s) {
+    llmExtraBodyHint.textContent = '可选：合并到请求体顶层（不会覆盖 model / messages / stream / response_format），适合配置各平台新增的特色参数。';
+    llmExtraBodyHint.style.color = '';
+    return true;
+  }
+  try {
+    LLMClient.parseExtraBody(s);
+    llmExtraBodyHint.textContent = 'JSON 格式有效，将在发送请求时合并。';
+    llmExtraBodyHint.style.color = 'var(--ok-fg)';
+    return true;
+  } catch (e) {
+    llmExtraBodyHint.textContent = e.message;
+    llmExtraBodyHint.style.color = 'var(--err-fg)';
+    return false;
+  }
+}
+
+function renderModelOptions(profile) {
+  const preset = LLMClient.getPreset(profile.presetId);
+  const merged = [];
+  const seen = new Set();
+  const push = (id) => {
+    const s = String(id || '').trim();
+    if (!s || seen.has(s)) return;
+    seen.add(s);
+    merged.push(s);
+  };
+  if (profile.model) push(profile.model);
+  for (const m of (profile.models || [])) push(m);
+  for (const m of llmModelsDevList) push(typeof m === 'string' ? m : m.id);
+  for (const m of (preset.suggestedModels || [])) push(m);
+
+  if (llmModelListEl) {
+    llmModelListEl.innerHTML = '';
+    for (const m of merged) {
+      const o = document.createElement('option');
+      o.value = m;
+      llmModelListEl.appendChild(o);
+    }
+  }
+  if (llmModelSelect) {
+    llmModelSelect.innerHTML = '';
+    const ph = document.createElement('option');
+    ph.value = '';
+    ph.textContent = merged.length ? `从列表快速选择模型（${merged.length} 个）…` : '暂无候选模型，可手动输入或点击下方拉取';
+    llmModelSelect.appendChild(ph);
+    for (const m of merged) {
+      const o = document.createElement('option');
+      o.value = m;
+      o.textContent = m;
+      if (m === profile.model) o.selected = true;
+      llmModelSelect.appendChild(o);
+    }
+  }
+}
+
+function renderProfilesBar() {
+  if (!llmProfilesBar) return;
+  llmProfilesBar.innerHTML = '';
+  for (const p of llmProfiles) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'llm-profile-chip' + (p.id === llmActiveProfileId ? ' active' : '');
+    btn.dataset.profileId = p.id;
+    btn.textContent = p.model ? `${p.name} · ${p.model}` : p.name;
+    btn.title = `切换到「${p.name}」（${p.apiBase || '未填地址'}）`;
+    btn.addEventListener('click', () => {
+      if (p.id === llmActiveProfileId) return;
+      syncActiveProfileFromInputs();
+      llmActiveProfileId = p.id;
+      llmModelsDevList = [];
+      renderActiveProfileEditor();
+      renderProfilesBar();
+      scheduleSave();
+    });
+    llmProfilesBar.appendChild(btn);
+  }
+}
+
+function renderActiveProfileEditor() {
+  const p = getActiveProfile();
+  if (llmProfileNameInput) llmProfileNameInput.value = p.name || '';
+  if (llmProviderPresetSelect) llmProviderPresetSelect.value = p.presetId || 'custom';
+  if (llmDeleteProfileBtn) llmDeleteProfileBtn.disabled = llmProfiles.length <= 1;
+  llmApiBaseInput.value = p.apiBase || '';
+  llmModelInput.value = p.model || '';
+  llmApiKeyInput.value = p.apiKey || '';
+  if (llmWebSearchInput) llmWebSearchInput.checked = !!p.webSearch;
+  if (llmExtraBodyInput) llmExtraBodyInput.value = p.extraBody || '';
+  if (llmModelsStatus) llmModelsStatus.textContent = p.models && p.models.length ? `已缓存 ${p.models.length} 个平台模型` : '';
+  const testStatusEl = document.getElementById('llmTestStatus');
+  if (testStatusEl) testStatusEl.textContent = '';
+  updateWebSearchHintFor(p);
+  validateExtraBodyHint(p.extraBody || '');
+  renderModelOptions(p);
+}
+
+function syncActiveProfileFromInputs() {
+  const p = getActiveProfile();
+  if (llmProfileNameInput) p.name = llmProfileNameInput.value.trim() || LLMClient.getPreset(p.presetId).name;
+  if (llmProviderPresetSelect) p.presetId = llmProviderPresetSelect.value || 'custom';
+  p.apiBase = llmApiBaseInput.value.trim();
+  p.model = llmModelInput.value.trim();
+  p.apiKey = llmApiKeyInput.value;
+  if (llmWebSearchInput) p.webSearch = !!llmWebSearchInput.checked;
+  if (llmExtraBodyInput) p.extraBody = llmExtraBodyInput.value;
+  updateWebSearchHintFor(p);
+  validateExtraBodyHint(p.extraBody);
+  renderProfilesBar();
+}
+
 // 从 chrome.storage.local 读 LLM 配置（apiKey 明文存本地——扩展 token 同级别本地存储，已知限制）。
 // 读失败不抛：设置页其余部分（服务器/登录）仍可用，只把错误写到保存状态行（此前无 try/catch，
 // 一次读失败会让字段编辑器整体白屏）。
 async function loadLlm() {
+  populatePresetSelects();
   try {
     const llm = await LLMClient.loadConfig();
     fieldsCache = { ...llm.fields };
-    llmApiBaseInput.value = llm.apiBase || '';
-    llmModelInput.value = llm.model || '';
-    llmApiKeyInput.value = llm.apiKey || '';
+    llmProfiles = (llm.profiles || []).map((p) => ({ ...p, models: [...(p.models || [])] }));
+    llmActiveProfileId = llm.activeProfileId || (llmProfiles[0] && llmProfiles[0].id) || '';
+    llmModelsDevList = [];
+    renderProfilesBar();
+    renderActiveProfileEditor();
   } catch (e) {
     fieldsCache = {};
     llmSaveStatus.textContent = '读取设置失败：' + (e && e.message ? e.message : e);
@@ -289,12 +508,19 @@ function scheduleSave() {
   llmSaveStatus.textContent = "保存中…";
 }
 
-// 本地 debounce 保存：字段 + LLM 连接写入 chrome.storage.local，不同步 worker。
+// 本地 debounce 保存：字段 + 多平台 LLM 配置写入 chrome.storage.local，不同步 worker。
 async function saveLlm() {
+  syncActiveProfileFromInputs();
+  const active = getActiveProfile();
   const cfg = {
-    apiBase: llmApiBaseInput.value.trim(),
-    model: llmModelInput.value.trim(),
-    apiKey: llmApiKeyInput.value.trim(),
+    apiBase: active.apiBase,
+    model: active.model,
+    apiKey: active.apiKey,
+    providerId: active.presetId,
+    webSearch: !!active.webSearch,
+    extraBody: active.extraBody || '',
+    activeProfileId: llmActiveProfileId,
+    profiles: llmProfiles,
     fields: collectFields(),
   };
   try {
@@ -312,10 +538,147 @@ document.getElementById("llmKeyToggle").addEventListener("click", () => {
   document.getElementById("llmKeyToggle").textContent = isPwd ? "隐藏" : "显示";
 });
 
-// LLM 连接输入变更 → 本地 debounce 保存
-["llmApiBase", "llmModel", "llmApiKey"].forEach((id) => {
-  document.getElementById(id).addEventListener("input", () => scheduleSave());
+// 添加新平台配置
+if (llmAddProfileBtn) {
+  llmAddProfileBtn.addEventListener('click', () => {
+    syncActiveProfileFromInputs();
+    const presetId = (llmPresetSelect && llmPresetSelect.value) || 'custom';
+    const preset = LLMClient.getPreset(presetId);
+    const sameCount = llmProfiles.filter((p) => p.presetId === presetId).length;
+    const name = sameCount > 0 ? `${preset.name} ${sameCount + 1}` : preset.name;
+    const created = LLMClient.createProfile(presetId, { name });
+    llmProfiles.push(created);
+    llmActiveProfileId = created.id;
+    llmModelsDevList = [];
+    renderProfilesBar();
+    renderActiveProfileEditor();
+    scheduleSave();
+  });
+}
+
+// 删除当前平台配置（至少保留 1 个）
+if (llmDeleteProfileBtn) {
+  llmDeleteProfileBtn.addEventListener('click', () => {
+    if (llmProfiles.length <= 1) return;
+    const idx = llmProfiles.findIndex((p) => p.id === llmActiveProfileId);
+    if (idx < 0) return;
+    llmProfiles.splice(idx, 1);
+    llmActiveProfileId = llmProfiles[Math.min(idx, llmProfiles.length - 1)].id;
+    llmModelsDevList = [];
+    renderProfilesBar();
+    renderActiveProfileEditor();
+    scheduleSave();
+  });
+}
+
+// 切换当前配置的平台类型：若地址/模型为空或仍是上一预设的默认值，自动替换为新预设默认值
+if (llmProviderPresetSelect) {
+  llmProviderPresetSelect.addEventListener('change', () => {
+    const p = getActiveProfile();
+    const prevPreset = LLMClient.getPreset(p.presetId);
+    const nextPreset = LLMClient.getPreset(llmProviderPresetSelect.value);
+    const prevNameUntouched = !p.name || p.name === '默认配置' || p.name === prevPreset.name;
+    const prevBaseUntouched = !llmApiBaseInput.value.trim() || llmApiBaseInput.value.trim() === prevPreset.apiBase;
+    const prevModelUntouched = !llmModelInput.value.trim() || llmModelInput.value.trim() === prevPreset.defaultModel;
+    p.presetId = nextPreset.id;
+    if (prevNameUntouched && llmProfileNameInput) {
+      p.name = nextPreset.name;
+      llmProfileNameInput.value = nextPreset.name;
+    }
+    if (prevBaseUntouched && nextPreset.apiBase) {
+      p.apiBase = nextPreset.apiBase;
+      llmApiBaseInput.value = nextPreset.apiBase;
+    }
+    if (prevModelUntouched && nextPreset.defaultModel) {
+      p.model = nextPreset.defaultModel;
+      llmModelInput.value = nextPreset.defaultModel;
+    }
+    llmModelsDevList = [];
+    updateWebSearchHintFor(p);
+    renderModelOptions(p);
+    renderProfilesBar();
+    scheduleSave();
+  });
+}
+
+// 从候选模型下拉快速填入模型名
+if (llmModelSelect) {
+  llmModelSelect.addEventListener('change', () => {
+    if (!llmModelSelect.value) return;
+    llmModelInput.value = llmModelSelect.value;
+    syncActiveProfileFromInputs();
+    scheduleSave();
+  });
+}
+
+// 拉取平台自带 GET /models 列表
+if (llmFetchModelsBtn) {
+  llmFetchModelsBtn.addEventListener('click', async () => {
+    syncActiveProfileFromInputs();
+    const p = getActiveProfile();
+    llmFetchModelsBtn.disabled = true;
+    if (llmModelsStatus) { llmModelsStatus.textContent = '正在从平台 /models 拉取模型列表…'; llmModelsStatus.style.color = ''; }
+    try {
+      const models = await LLMClient.fetchProviderModels(p.apiBase, p.apiKey);
+      p.models = models;
+      if (!p.model && models.length) {
+        p.model = models[0];
+        llmModelInput.value = models[0];
+      }
+      renderModelOptions(p);
+      renderProfilesBar();
+      if (llmModelsStatus) { llmModelsStatus.textContent = `已从平台拉取 ${models.length} 个模型`; llmModelsStatus.style.color = 'var(--ok-fg)'; }
+      scheduleSave();
+    } catch (e) {
+      if (llmModelsStatus) { llmModelsStatus.textContent = e.message || '拉取模型失败'; llmModelsStatus.style.color = 'var(--err-fg)'; }
+    } finally {
+      llmFetchModelsBtn.disabled = false;
+    }
+  });
+}
+
+// 按需从 models.dev 同步参考目录（不自动后台请求）
+if (llmSyncModelsDevBtn) {
+  llmSyncModelsDevBtn.addEventListener('click', async () => {
+    syncActiveProfileFromInputs();
+    const p = getActiveProfile();
+    llmSyncModelsDevBtn.disabled = true;
+    if (llmModelsStatus) { llmModelsStatus.textContent = '正在从 models.dev 同步参考模型目录…'; llmModelsStatus.style.color = ''; }
+    try {
+      const res = await LLMClient.fetchModelsDevCatalog(p.presetId, { force: true });
+      llmModelsDevList = res.models || [];
+      if (!p.apiBase && res.apiBase) {
+        p.apiBase = res.apiBase;
+        llmApiBaseInput.value = res.apiBase;
+      }
+      renderModelOptions(p);
+      if (llmModelsStatus) {
+        llmModelsStatus.textContent = `已从 models.dev 载入 ${llmModelsDevList.length} 个参考模型（可下拉选择或手动填写）`;
+        llmModelsStatus.style.color = 'var(--ok-fg)';
+      }
+    } catch (e) {
+      if (llmModelsStatus) { llmModelsStatus.textContent = e.message || '同步 models.dev 失败'; llmModelsStatus.style.color = 'var(--err-fg)'; }
+    } finally {
+      llmSyncModelsDevBtn.disabled = false;
+    }
+  });
+}
+
+// LLM 连接输入变更 → 同步当前配置并 debounce 保存
+["llmProfileName", "llmApiBase", "llmModel", "llmApiKey", "llmExtraBody"].forEach((id) => {
+  const node = document.getElementById(id);
+  if (node) node.addEventListener("input", () => {
+    syncActiveProfileFromInputs();
+    if (id === 'llmModel') renderModelOptions(getActiveProfile());
+    scheduleSave();
+  });
 });
+if (llmWebSearchInput) {
+  llmWebSearchInput.addEventListener("change", () => {
+    syncActiveProfileFromInputs();
+    scheduleSave();
+  });
+}
 
 // 添加字段的类型选择（与行内类型下拉共用 FIELD_TYPE_LABELS）
 (function populateAddType() {
@@ -355,6 +718,8 @@ async function testLlm() {
       apiBase: llmApiBaseInput.value.trim(),
       model: llmModelInput.value.trim(),
       apiKey: llmApiKeyInput.value.trim(),
+      providerId: llmProviderPresetSelect ? llmProviderPresetSelect.value : 'custom',
+      extraBody: llmExtraBodyInput ? llmExtraBodyInput.value : '',
     }, { timeoutMs: LLM_TEST_TIMEOUT_MS });
     statusEl.textContent = "连接成功"; statusEl.style.color = "var(--ok-fg)";
   } catch (e) {
@@ -388,9 +753,10 @@ function initPrivacySection() {
     clearBtn.addEventListener('click', async () => {
       // 只清凭据与 AI 配置（服务器地址/抓取偏好属设置，保留）；卸载扩展会清掉全部本机数据
       try {
-        await chrome.storage.local.remove(['authToken', 'authUsername', 'llm', 'llmCapabilities']);
+        await chrome.storage.local.remove(['authToken', 'authUsername', 'llm', 'llmCapabilities', 'llmModelsDevCache']);
         configCache = { ...(configCache || {}), authToken: undefined, authUsername: undefined };
         if (typeof renderAuthUI === 'function') renderAuthUI();
+        await loadLlm();
         if (statusEl) statusEl.textContent = '已清除本机登录状态与 AI 配置';
       } catch (e) {
         if (statusEl) statusEl.textContent = '清除失败：' + (e && e.message ? e.message : e);

@@ -94,7 +94,7 @@ test('F50 options：服务器地址可留空（= 用默认）且登录回退默�
   win.document.getElementById('saveConfig').click();
   await new Promise((r) => setTimeout(r, 0));
   assert.equal(env.storageMap.get('serverUrl'), '', '空值落库（语义 = 使用默认）');
-  assert.match(win.document.getElementById('statusBar').textContent, /默认服务器/, '提示说明将使用默认地址');
+  assert.match(win.document.getElementById('statusBar').textContent, /自己部署的服务域名/, '留空保存时明确提示上传与登录前需填写自己部署的域名');
 
   // 非法地址仍被拦
   win.document.getElementById('serverUrl').value = 'not a url';
@@ -119,9 +119,12 @@ test('F50 options：服务器地址可留空（= 用默认）且登录回退默�
   assert.equal(env2.storageMap.get('authToken'), 'T', '登录成功');
 });
 
-test('F50 options.html：服务器地址输入框有默认值提示（指向账户域）', () => {
+test('F50 options.html：服务器地址提示明确要求填写自己部署的域名（不含“通常无需修改”和“需带 /privacy”）', () => {
   const html = readExtFile('options.html');
-  assert.match(html, /id="serverUrl"[^>]*placeholder="https:\/\/account\.example\.com"/, 'placeholder 指向账户域');
-  assert.match(html, /留空即使用默认/, '说明留空语义');
-  assert.match(html, /分享链接在 share\.example\.com/, '说明账户域与内容域的分工，避免用户困惑');
+  assert.match(html, /id="serverUrl"[^>]*placeholder="https:\/\/account\.example\.com"/, 'placeholder 给出账户域示例格式');
+  assert.ok(!html.includes('通常无需修改'), '不再误导用户“通常无需修改”');
+  assert.ok(!html.includes('默认已指向'), '不再宣称“默认已指向”占位域名');
+  assert.ok(!html.includes('需带 /privacy'), '用户自用无需提示“需带 /privacy 隐私政策页”');
+  assert.match(html, /自己部署的 Cloudflare Worker/, '明确说明需要填写自己部署的服务域名');
+  assert.match(html, /账户与 API 所在域/, '说明双域隔离时应填写账户域');
 });

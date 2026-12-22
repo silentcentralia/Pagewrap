@@ -114,7 +114,7 @@ test('F57 摘要在 A 进行中切到 B → B 无 A 的摘要进度；切回 A �
 
   await activate(env, 2); // 切到 B
   assert.equal(el(win, 'summaryStatus').style.display, 'none', 'B 的摘要徽章隐藏（不显示 A 的进度）');
-  assert.equal(el(win, 'summaryBtn').disabled, true, 'B 无抓取 → 摘要按钮禁用');
+  assert.equal(el(win, 'summaryBtn').disabled, false, 'B 空闲 → 摘要按钮保持可用（不继承 A 的生成中禁用态）');
   assert.equal(el(win, 'summaryCancelBtn').style.display, 'none', 'B 不显示 A 的「取消」');
 
   await activate(env, 1); // 切回 A（生成仍在进行）
@@ -217,7 +217,7 @@ test('F57 问答在 A 流式进行中切到 B → B 无 A 的问答进度与回�
   await activate(env, 2);
   assert.equal(el(win, 'qaStatus').style.display, 'none', 'B 的问答徽章隐藏（不显示 A 的进度）');
   assert.ok(!el(win, 'qaMessages').innerHTML.includes('答案-A'), 'B 的面板不出现 A 的流式回答');
-  assert.equal(el(win, 'qaSendBtn').disabled, true, 'B 无抓取 → 提问按钮禁用');
+  assert.equal(el(win, 'qaSendBtn').disabled, false, 'B 空闲 → 提问按钮保持可用（不继承 A 的流式禁用态）');
 
   releaseStream(); // A 的流式回答此刻才跑完（面板正在展示 B）
   await pending;

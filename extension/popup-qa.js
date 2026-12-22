@@ -49,10 +49,13 @@ const QA_SYSTEM_PROMPT =
   '   That marked paragraph is the ONLY place outside knowledge is allowed — clearly present it as not coming from the webpage, and never blend it into the page-based part or claim the page supports it.\n' +
   '4. This is a multi-turn conversation: you may refer to earlier questions and answers.';
 
+const QA_WEB_SEARCH_RULE =
+  '\n5. Web search is enabled for this request: when the webpage lacks up-to-date facts or background needed to answer the question, you may search the web, place those findings under a separate paragraph labelled 「补充（联网搜索）」 (instead of 「补充（非页面内容）」), and include source links when available.';
+
 // 构造完整 messages：system + 页面 context（首条 user + 一条 assistant 确认）+ 每轮 q/a。
 // 页面全文只随首条 user 发送一次，后续轮次增量追加——每问都带完整历史（多轮语义）。
 // 末轮 a 为空（提问瞬间）时自然只追加 user，不产生空 assistant 消息。
-function buildQaMessages(capture, turns) {
+function buildQaMessages(capture, turns, opts = {}) {
   const ctx = [
     '下面是抓取到的网页内容。请以它为主要依据回答用户后续的问题；网页未提及的部分按系统提示第 3 条处理。',
     '',
@@ -62,8 +65,9 @@ function buildQaMessages(capture, turns) {
     '网页内容：',
     capture.text || '',
   ].join('\n');
+  const sys = opts.webSearch ? (QA_SYSTEM_PROMPT + QA_WEB_SEARCH_RULE) : QA_SYSTEM_PROMPT;
   const msgs = [
-    { role: 'system', content: QA_SYSTEM_PROMPT },
+    { role: 'system', content: sys },
     { role: 'user', content: ctx },
     { role: 'assistant', content: '好的，我已阅读网页内容，请提问。' },
   ];
@@ -79,18 +83,38 @@ function buildQaMessages(capture, turns) {
 // F57：整轮问答（进度/状态/「取消」句柄/忙碌标记）归属发起时的 tab；流式 delta 已按场景令牌
 // 拦截跨页写入，这里把其余进度与状态也按住归属写，不碰当前展示的别人面板。
 async function askQa() {
-  if (qaStreaming) return;
-  if (!currentCapture) { showQaStatus('请先抓取内容', 'error'); return; }
-  if (!currentCapture.text) { showQaStatus('未能提取页面文本', 'error'); return; }
+  if (qaStreaming || isTabBusy('capture', panelTabId)) return;
   const q = (qaInput.value || '').trim();
   if (!q) return;
-  // 先钉住归属（后面的 await 期间用户可能切 tab / 重抓取）
+  const initTabId = panelTabId;
+  if (currentCapture && !currentCapture.text) { showQaStatus('未能提取页面文本', 'error', initTabId); return; }
+  const initialCapture = currentCapture;
+  const llm = await LLMClient.loadConfig();
+  const llmReady = typeof LLMClient.isConfigReady === 'function'
+    ? LLMClient.isConfigReady(llm)
+    : !!(llm.apiBase && llm.apiKey && llm.model);
+  if (!llmReady) { showQaStatus('请先在设置页配置 LLM', 'error', initTabId); return; }
+  // 读配置期间面板已换人（切 tab / 重抓取）→ 本次点击作废（否则会把轮次塞进别人的对话对象）
+  if (!panelShows(initTabId) || (initialCapture && currentCapture !== initialCapture)) return;
+
+  // 未抓取时自动按「主要内容」模式抓取（抓取失败/取消时保留输入框里已打的问题文字）
+  if (!currentCapture) {
+    showQaStatus('正在自动抓取主要内容…', 'loading', initTabId);
+    const captured = await capturePage('main', { autoExpand: false });
+    if (!captured) {
+      const capErr = panelUiOf(initTabId).badges.capture && panelUiOf(initTabId).badges.capture.text;
+      showQaStatus(capErr || '自动抓取失败，无法回答', 'error', initTabId);
+      return;
+    }
+    if (!panelShows(initTabId)) {
+      // 用户在自动抓取期间切走了 tab：抓取结果已归档回原 tab，问题草稿留在原 tab 槽位，不越权写别的面板
+      clearStatusBar('qa', initTabId);
+      return;
+    }
+  }
+  if (!currentCapture.text) { showQaStatus('未能提取页面文本', 'error', initTabId); return; }
   const sceneCapture = currentCapture;
   const ownerTabId = captureOwnerTabId(sceneCapture);
-  const llm = await LLMClient.loadConfig();
-  if (!llm.apiBase || !llm.apiKey || !llm.model) { showQaStatus('请先在设置页配置 LLM', 'error', ownerTabId); return; }
-  // 读配置期间面板已换人（切 tab / 重抓取）→ 本次点击作废（否则会把轮次塞进别人的对话对象）
-  if (currentCapture !== sceneCapture || !panelShows(ownerTabId)) return;
   // 场景令牌兜底（showCapturedContent 已在换抓取对象时重置；此处防直改 window 状态的测试/异常路径）
   const qa = ensureQa();
   const conv = activeConversation(qa);
@@ -114,13 +138,18 @@ async function askQa() {
   // 新提问落地 → 自动展开历史（成为唯一展开项，其他 frame 收起）：用户手动收起后再提问，新轮次必须可见
   expandFrame(qaHeader);
   scrollQaTurnIntoView(); // 新轮次滚进视野（流式期间不跟随，避免与用户阅读抢滚动）
-  showQaProgress('正在思考…', ownerTabId);
+  const webSearchOn = effectiveQaWebSearch(ownerTabId);
+  showQaProgress(webSearchOn ? '正在思考（联网）…' : '正在思考…', ownerTabId);
   try {
-    const answer = await LLMClient.chat(llm, buildQaMessages(sceneCapture, sceneConv.turns), {
+    const answer = await LLMClient.chat(llm, buildQaMessages(sceneCapture, sceneConv.turns, { webSearch: webSearchOn }), {
       timeoutMs: summaryTimeoutMs,
       signal: abortCtrl.signal, // 「取消」中断流
       // opencode 端点会话 id（F38）：同一对话的各轮共用，让厂商把整条对话路由/缓存到一处
       sessionId: sceneConv.sessionId,
+      webSearch: webSearchOn,
+      onWebSearchFallback: () => {
+        showQaProgress('当前模型不支持联网搜索，已自动关闭联网并重试…', ownerTabId);
+      },
       onDelta: (frag, full) => {
         turn.a = full; // 持续写入轮次对象（面板切走时闭包仍在积累，完成时归档）
         scheduleQaStreamRender();

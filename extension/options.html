@@ -42,8 +42,47 @@
     }
 
     * { box-sizing: border-box; margin: 0; padding: 0; }
-    body { font-family: system-ui, -apple-system, sans-serif; max-width: 520px; margin: 0 auto; padding: 24px 16px; background: var(--bg); color: var(--text-1); }
-    h1 { font-size: 20px; margin-bottom: 16px; color: var(--text-1); }
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 820px; margin: 0 auto; padding: 24px 20px; background: var(--bg); color: var(--text-1); }
+    h1 { font-size: 20px; margin-bottom: 18px; color: var(--text-1); }
+    /* 左侧分页导航 + 右侧内容区 */
+    .options-layout { display: flex; align-items: flex-start; gap: 24px; }
+    .options-nav {
+      flex: 0 0 168px; position: sticky; top: 24px;
+      display: flex; flex-direction: column; gap: 4px;
+      padding-right: 14px; border-right: 1px solid var(--border);
+    }
+    .nav-item {
+      width: 100%; margin-top: 0; padding: 9px 12px;
+      display: flex; align-items: center; gap: 8px;
+      text-align: left; font-size: 13px; font-weight: 500;
+      color: var(--text-2); background: transparent; border: 1px solid transparent;
+      border-radius: var(--radius-btn); cursor: pointer;
+    }
+    .nav-item:hover { background: var(--surface-2); color: var(--text-1); }
+    .nav-item.active { background: var(--brand-1); color: var(--brand-ink-soft); font-weight: 600; }
+    .nav-icon { display: inline-flex; flex: none; color: currentColor; opacity: .85; }
+    .nav-icon svg { display: block; width: 15px; height: 15px; }
+    .options-content { flex: 1 1 auto; min-width: 0; max-width: 560px; }
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; }
+    .tab-panel > .section:first-child { padding-top: 0; }
+    @media (max-width: 640px) {
+      .options-layout { flex-direction: column; gap: 14px; }
+      .options-nav {
+        position: static; width: 100%; flex: none;
+        flex-direction: row; flex-wrap: wrap;
+        padding-right: 0; padding-bottom: 10px;
+        border-right: none; border-bottom: 1px solid var(--border);
+      }
+      .nav-item { width: auto; flex: 1 1 auto; justify-content: center; padding: 8px 10px; }
+      .options-content { width: 100%; max-width: none; }
+    }
+    .about-card { border: 1px solid var(--border); border-radius: var(--radius-card); padding: 12px 14px; background: var(--surface); display: flex; flex-direction: column; gap: 8px; }
+    .about-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; font-size: 13px; }
+    .about-label { color: var(--text-2); flex: none; }
+    .about-val { color: var(--text-1); font-weight: 500; word-break: break-all; text-align: right; }
+    .about-val a { color: var(--brand-7); text-decoration: none; }
+    .about-val a:hover { text-decoration: underline; }
     /* frame 现代化（2026-09-25）：放弃圆角白卡堆叠，改扁平分区 + 细分隔线（与面板同语言） */
     .section { background: transparent; padding: 18px 0; }
     .section + .section { border-top: 1px solid var(--border); }
@@ -106,6 +145,21 @@
     .add-row select { flex: 0 0 auto; width: auto; max-width: 172px; }
     .add-row button { margin-top: 0; flex: 1; }
     .inline-btn { flex: none; width: auto; margin-top: 0; }
+    /* ---- 多平台 LLM 配置 ---- */
+    .llm-profiles-bar { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 8px; }
+    .llm-profile-chip { width: auto; margin-top: 0; padding: 5px 10px; font-size: 12px; line-height: 1.4; font-weight: 500; background: var(--surface); color: var(--text-2); border: 1px solid var(--border); border-radius: 6px; }
+    .llm-profile-chip:hover { background: var(--surface-2); color: var(--text-1); border-color: var(--border-strong); }
+    .llm-profile-chip.active { background: var(--brand-1); color: var(--brand-ink-soft); border-color: transparent; font-weight: 600; }
+    .llm-profile-chip.active::before { content: "✓ "; font-weight: 700; color: var(--brand-5); }
+    .llm-profile-card { border: 1px solid var(--border); border-radius: var(--radius-card); padding: 12px; margin-top: 10px; background: var(--surface); }
+    .llm-row { display: flex; gap: 6px; align-items: center; }
+    .llm-row > input, .llm-row > select { flex: 1; min-width: 0; }
+    .llm-actions-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+    .llm-actions-row button { flex: 1 1 auto; width: auto; margin-top: 0; padding: 7px 10px; font-size: 12px; }
+    .llm-del-btn { width: auto; flex: none; margin-top: 0; padding: 8px 10px; font-size: 12px; color: var(--err-fg); border-color: var(--border); background: transparent; }
+    .llm-del-btn:hover { background: var(--err-bg); border-color: var(--err-line); }
+    .llm-del-btn:disabled { opacity: .4; cursor: default; background: transparent; border-color: var(--border); }
+    #llmExtraBody { min-height: 54px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; resize: vertical; }
     .status { margin-top: 10px; padding: 8px; border-radius: var(--radius-btn); font-size: 12px; background: var(--surface-2); color: var(--text-2); text-align: center; }    .status.success { background: var(--ok-bg); color: var(--ok-fg); }
     .status.error { background: var(--err-bg); color: var(--err-fg); }
     .hide { display: none; }
@@ -114,90 +168,183 @@
   </style>
 </head>
 <body>
-  <h1>网页分享助手 · 设置</h1>
+  <h1>Pagewrap 网页分享助手 · 设置</h1>
 
-  <div class="section">
-    <div class="section-title">服务器设置</div>
-    <label>分享服务地址</label>
-    <input type="text" id="serverUrl" placeholder="https://account.example.com">
-    <div class="hint">默认已指向 <b>https://account.example.com</b>（账户与 API 所在域；分享链接在 share.example.com），通常无需修改；留空即使用默认。自建实例填自己的 Worker 地址（需带 /privacy 隐私政策页）。</div>
-    <button id="saveConfig" class="btn-primary">保存服务器设置</button>
+  <div class="options-layout">
+    <nav class="options-nav" role="tablist" aria-label="设置分组">
+      <button type="button" class="nav-item active" role="tab" aria-selected="true" data-tab="server">
+        <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="8" rx="2"/><rect x="2" y="13" width="20" height="8" rx="2"/><line x1="6" y1="7" x2="6.01" y2="7"/><line x1="6" y1="17" x2="6.01" y2="17"/></svg></span>
+        <span>服务器与账户</span>
+      </button>
+      <button type="button" class="nav-item" role="tab" aria-selected="false" data-tab="llm">
+        <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z"/></svg></span>
+        <span>AI 提供商</span>
+      </button>
+      <button type="button" class="nav-item" role="tab" aria-selected="false" data-tab="capture">
+        <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><path d="M7 8h10"/><path d="M7 12h10"/><path d="M7 16h6"/></svg></span>
+        <span>抓取与摘要</span>
+      </button>
+      <button type="button" class="nav-item" role="tab" aria-selected="false" data-tab="about">
+        <span class="nav-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg></span>
+        <span>隐私与关于</span>
+      </button>
+    </nav>
+
+    <main class="options-content">
+      <!-- 分页 1：服务器设置与账户登录 -->
+      <div class="tab-panel active" role="tabpanel" data-panel="server">
+        <div class="section">
+          <div class="section-title">服务器设置</div>
+          <label>分享服务地址</label>
+          <input type="text" id="serverUrl" placeholder="https://account.example.com">
+          <div class="hint">请填写你自己部署的 Cloudflare Worker 分享服务地址（例如 <b>https://account.example.com</b>；如启用双域隔离，请填账户与 API 所在域，分享链接会自动使用对应的内容域）。仅本地抓取、AI 摘要与网页问答无需配置；需要使用登录、我的剪辑或「保存并生成链接」前，请先改为你的实际部署域名。</div>
+          <button id="saveConfig" class="btn-primary">保存服务器设置</button>
+        </div>
+
+        <div class="section">
+          <div class="section-title">账户</div>
+          <div id="loginForm">
+            <label>用户名</label>
+            <input type="text" id="loginUsername" autocomplete="username">
+            <label>密码</label>
+            <input type="password" id="loginPassword" autocomplete="current-password">
+            <button id="loginBtn" class="btn-primary">登录</button>
+            <button id="registerBtn" class="btn-link" style="margin-top:8px">注册账号（跳转网页）</button>
+          </div>
+          <div id="loggedInView" class="hide">
+            <p>已登录：<b id="currentUsername"></b></p>
+            <button id="logoutBtn" class="btn-secondary">退出登录</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 分页 2：AI 提供商设置 -->
+      <div class="tab-panel" role="tabpanel" data-panel="llm" hidden>
+        <div class="section">
+          <div class="section-title">LLM 连接</div>
+          <p class="section-desc">摘要与问答由扩展直接调用 LLM，可添加多个主流平台配置并一键切换。所有配置与 API Key 仅保存在本地浏览器，不会同步到服务器。</p>
+
+          <div id="llmProfilesBar" class="llm-profiles-bar"></div>
+          <div class="add-row" style="margin-top:6px">
+            <select id="llmPresetSelect" title="选择要添加的主流 LLM 平台预设"></select>
+            <button type="button" id="llmAddProfileBtn" class="btn-secondary">添加平台配置</button>
+          </div>
+
+          <div class="llm-profile-card" id="llmProfileEditor">
+            <label>配置名称与平台类型</label>
+            <div class="llm-row">
+              <input type="text" id="llmProfileName" placeholder="配置名称（如 DeepSeek）">
+              <select id="llmProviderPreset" style="flex:0 0 auto;width:auto;max-width:170px" title="平台类型（决定默认地址、models.dev 目录与联网搜索参数格式）"></select>
+              <button type="button" id="llmDeleteProfileBtn" class="llm-del-btn" title="删除当前配置">删除</button>
+            </div>
+
+            <label>API Base URL</label>
+            <input type="text" id="llmApiBase" placeholder="https://api.openai.com/v1">
+            <div class="hint">填 API 根地址即可（如 https://api.openai.com/v1），无需追加 /chat/completions（已填完整端点也能识别）。OpenCode Go 会话头 x-opencode-session 由扩展自动带上。</div>
+
+            <label>模型</label>
+            <input type="text" id="llmModel" list="llmModelList" placeholder="gpt-4o-mini">
+            <datalist id="llmModelList"></datalist>
+            <div class="llm-row" style="margin-top:6px">
+              <select id="llmModelSelect" title="从已获取或推荐的模型列表中快速选择">
+                <option value="">从列表快速选择模型…</option>
+              </select>
+            </div>
+            <div class="llm-actions-row">
+              <button type="button" id="llmFetchModelsBtn" class="btn-secondary">拉取平台模型 (/models)</button>
+              <button type="button" id="llmSyncModelsDevBtn" class="btn-secondary">参考目录 (models.dev)</button>
+            </div>
+            <div id="llmModelsStatus" class="hint" style="margin-top:6px"></div>
+
+            <label>API Key（仅保存在本地）</label>
+            <div style="display:flex;gap:6px">
+              <input type="password" id="llmApiKey" placeholder="sk-..." style="flex:1;min-width:0">
+              <button type="button" id="llmKeyToggle" class="btn-secondary inline-btn">显示</button>
+            </div>
+
+            <label class="check-row">
+              <input type="checkbox" id="llmWebSearch">
+              <span>网页问答默认开启联网搜索</span>
+            </label>
+            <div id="llmWebSearchHint" class="hint"></div>
+
+            <label>额外请求参数（可选，JSON 对象）</label>
+            <textarea id="llmExtraBody" rows="2" placeholder='例如：{"enable_thinking": true} 或平台自定义联网/推理参数'></textarea>
+            <div id="llmExtraBodyHint" class="hint">可选：合并到请求体顶层（不会覆盖 model / messages / stream / response_format），适合配置各平台新增的特色参数。</div>
+
+            <button type="button" id="llmTestBtn" class="btn-secondary">测试连接</button>
+            <div id="llmTestStatus" style="font-size:12px;color:var(--text-3);margin-top:6px"></div>
+          </div>
+          <div class="status" id="llmSaveStatus" style="font-size:12px">就绪</div>
+        </div>
+      </div>
+
+      <!-- 分页 3：抓取设置与摘要字段 -->
+      <div class="tab-panel" role="tabpanel" data-panel="capture" hidden>
+        <div class="section">
+          <div class="section-title">抓取设置</div>
+          <p class="section-desc">「抓取主内容」时提取正文的算法（不作用于完整页 / 选中）。切换即自动保存。</p>
+          <select id="extractionMethod">
+            <option value="readability" selected>Readability（浏览器阅读模式算法，更通用，推荐）</option>
+            <option value="custom">插件默认算法（可能会抓取更多额外内容，当Readability失效时可选择）</option>
+          </select>
+          <label class="check-row">
+            <input type="checkbox" id="includeImages">
+            <span>包含图片</span>
+          </label>
+          <div class="hint">仅对「主要内容 / 选中内容」生效：勾选后把页面图片一并内嵌进抓取结果（体积更大、上传更慢）。「完整页面」始终内嵌图片（自包含必需）。勾选即自动保存。</div>
+        </div>
+
+        <div class="section">
+          <div class="section-title">摘要字段</div>
+          <p class="section-desc">自定义 AI 摘要的每个字段显示名、提示词与输出类型（字段 key 自动生成）；左侧勾选控制该字段是否参与生成，↑↓ 调整顺序。改动仅保存在本地浏览器。</p>
+          <div id="fieldsEditor"></div>
+          <div class="add-row">
+            <select id="addFieldType"></select>
+            <button id="addField" class="btn-secondary">添加字段</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 分页 4：隐私说明与关于本插件 -->
+      <div class="tab-panel" role="tabpanel" data-panel="about" hidden>
+        <div class="section">
+          <div class="section-title">数据与隐私</div>
+          <p class="section-desc">扩展只处理下面这些数据；<b>没有</b>遥测、统计或广告，不出售数据，也不用你的内容训练模型。</p>
+          <ul class="privacy-list">
+            <li><b>抓取的网页内容</b>（HTML/文本/图片/元数据）：仅在你点击抓取后从当前标签页读取，上传到你配置的分享服务器以生成分享链接。</li>
+            <li><b>AI 摘要 / 网页问答</b>：页面文本与你的提问直接发送到<b>你自己配置</b>的 AI 服务商；<b>API Key 只保存在本机</b>（chrome.storage.local），只发往该端点，不会上传到分享服务器。</li>
+            <li><b>账号与登录</b>：用户名、密码、会话 Token 用于访问你的分享工作区（密码与 Token 在服务器侧只存哈希）。</li>
+            <li><b>本机设置</b>：服务器地址、AI 配置、摘要字段、抓取偏好——只存本机。</li>
+          </ul>
+          <p style="font-size:12.5px;margin:8px 0 0"><a id="privacyPolicyLink" href="#" target="_blank" rel="noopener">查看完整隐私政策</a></p>
+          <button id="clearLocalData" class="btn-secondary">清除本机登录与 AI 配置</button>
+          <div class="status" id="privacyStatus" style="font-size:12px">卸载扩展会删除全部本机数据</div>
+        </div>
+
+        <div class="section">
+          <div class="section-title">关于本插件</div>
+          <div class="about-card">
+            <div class="about-row">
+              <span class="about-label">名称</span>
+              <span class="about-val">Pagewrap · 网页分享助手</span>
+            </div>
+            <div class="about-row">
+              <span class="about-label">版本</span>
+              <span class="about-val" id="aboutVersion">v1.1.0</span>
+            </div>
+            <div class="about-row">
+              <span class="about-label">开源仓库（GitHub）</span>
+              <span class="about-val"><a id="aboutGithubLink" href="#" target="_blank" rel="noopener">Pagewrap</a></span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="status" id="statusBar">就绪</div>
+    </main>
   </div>
-
-  <div class="section">
-    <div class="section-title">抓取设置</div>
-    <p class="section-desc">「抓取主内容」时提取正文的算法（不作用于完整页 / 选中）。切换即自动保存。</p>
-    <select id="extractionMethod">
-      <option value="readability" selected>Readability（浏览器阅读模式算法，更通用，推荐）</option>
-      <option value="custom">插件默认算法（可能会抓取更多额外内容，当Readability失效时可选择）</option>
-    </select>
-    <label class="check-row">
-      <input type="checkbox" id="includeImages">
-      <span>包含图片</span>
-    </label>
-    <div class="hint">仅对「主要内容 / 选中内容」生效：勾选后把页面图片一并内嵌进抓取结果（体积更大、上传更慢）。「完整页面」始终内嵌图片（自包含必需）。勾选即自动保存。</div>
-  </div>
-
-  <div class="section">
-    <div class="section-title">账户</div>
-    <div id="loginForm">
-      <label>用户名</label>
-      <input type="text" id="loginUsername" autocomplete="username">
-      <label>密码</label>
-      <input type="password" id="loginPassword" autocomplete="current-password">
-      <button id="loginBtn" class="btn-primary">登录</button>
-      <button id="registerBtn" class="btn-link" style="margin-top:8px">注册账号（跳转网页）</button>
-    </div>
-    <div id="loggedInView" class="hide">
-      <p>已登录：<b id="currentUsername"></b></p>
-      <button id="logoutBtn" class="btn-secondary">退出登录</button>
-    </div>
-  </div>
-
-  <div class="section">
-    <div class="section-title">摘要字段</div>
-    <p class="section-desc">自定义 AI 摘要的每个字段显示名、提示词与输出类型（字段 key 自动生成）；左侧勾选控制该字段是否参与生成，↑↓ 调整顺序。改动仅保存在本地浏览器。</p>
-    <div id="fieldsEditor"></div>
-    <div class="add-row">
-      <select id="addFieldType"></select>
-      <button id="addField" class="btn-secondary">添加字段</button>
-    </div>
-  </div>
-
-  <div class="section">
-    <div class="section-title">LLM 连接</div>
-    <p class="section-desc">摘要由扩展直接调用 LLM，配置只保存在本地浏览器，不会同步到服务器。</p>
-    <label>API Base URL</label>
-    <input type="text" id="llmApiBase" placeholder="https://api.openai.com/v1">
-    <div class="hint">填 API 根地址即可（如 https://api.openai.com/v1），无需追加 /chat/completions（已填完整端点也能识别）。OpenCode Go 订阅端点为 https://opencode.ai/zen/go/v1，其必需的 x-opencode-session 会话头由扩展自动带上。</div>
-    <label>模型</label>
-    <input type="text" id="llmModel" placeholder="gpt-4o-mini">
-    <label>API Key（仅保存在本地）</label>
-    <div style="display:flex;gap:6px">
-      <input type="password" id="llmApiKey" placeholder="sk-..." style="flex:1;min-width:0">
-      <button type="button" id="llmKeyToggle" class="btn-secondary inline-btn">显示</button>
-    </div>
-    <button id="llmTestBtn" class="btn-secondary">测试连接</button>
-    <div id="llmTestStatus" style="font-size:12px;color:var(--text-3);margin-top:6px"></div>
-    <div class="status" id="llmSaveStatus" style="font-size:12px">就绪</div>
-  </div>
-
-
-  <div class="section">
-    <div class="section-title">数据与隐私</div>
-    <p class="section-desc">扩展只处理下面这些数据；<b>没有</b>遥测、统计或广告，不出售数据，也不用你的内容训练模型。</p>
-    <ul class="privacy-list">
-      <li><b>抓取的网页内容</b>（HTML/文本/图片/元数据）：仅在你点击抓取后从当前标签页读取，上传到你配置的分享服务器以生成分享链接。</li>
-      <li><b>AI 摘要 / 网页问答</b>：页面文本与你的提问直接发送到<b>你自己配置</b>的 AI 服务商；<b>API Key 只保存在本机</b>（chrome.storage.local），只发往该端点，不会上传到分享服务器。</li>
-      <li><b>账号与登录</b>：用户名、密码、会话 Token 用于访问你的分享工作区（密码与 Token 在服务器侧只存哈希）。</li>
-      <li><b>本机设置</b>：服务器地址、AI 配置、摘要字段、抓取偏好——只存本机。</li>
-    </ul>
-    <p style="font-size:12.5px;margin:8px 0 0"><a id="privacyPolicyLink" href="#" target="_blank" rel="noopener">查看完整隐私政策</a></p>
-    <button id="clearLocalData" class="btn-secondary">清除本机登录与 AI 配置</button>
-    <div class="status" id="privacyStatus" style="font-size:12px">卸载扩展会删除全部本机数据</div>
-  </div>
-
-  <div class="status" id="statusBar">就绪</div>
+  <script src="llm-providers.js"></script>
   <script src="llm-config.js"></script>
   <script src="llm-prompt.js"></script>
   <script src="llm-http.js"></script>

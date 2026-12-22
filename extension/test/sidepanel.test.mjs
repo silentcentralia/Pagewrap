@@ -45,7 +45,7 @@ test('onActivated 切换 tab → 清空抓取/摘要并回到就绪态', async (
   assert.equal(win.document.getElementById('qaSection').style.display, '', '问答卡常显');
   assert.equal(win.document.getElementById('qaSection').classList.contains('has-content'), false, '问答无可折叠内容 → 标题栏不可点');
   assert.equal(win.document.getElementById('saveBtn').disabled, false, '保存按钮顶部常驻、不随切页禁用');
-  assert.equal(win.document.getElementById('summaryBtn').disabled, true, '摘要按钮回到禁用');
+  assert.equal(win.document.getElementById('summaryBtn').disabled, false, '未抓取页摘要按钮保持可用（点击自动按主要内容抓取）');
   assert.equal(win.document.getElementById('summaryFields').innerHTML, '', '摘要字段清空');
   assert.equal(win.document.getElementById('resultLink').classList.contains('show'), false, '结果链接隐藏');
   assert.match(win.document.getElementById('captureStatus').textContent, /页面已切换/, '状态条提示页面已切换');

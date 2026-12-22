@@ -126,11 +126,11 @@ for (const page of ['popup.html', 'sidepanel.html', 'options.html']) {
     try {
       // 等 <script src> 读完（fromFile + resources:usable 是异步的）：等到页面自己的脚本也已求值
       for (let i = 0; i < 60 && typeof w[ownFn] !== 'function'; i++) await new Promise((r) => setTimeout(r, 25));
-      for (const ns of ['LLMConfig', 'LLMPrompt', 'LLMHttp', 'LLMParse']) {
+      for (const ns of ['LLMProviders', 'LLMConfig', 'LLMPrompt', 'LLMHttp', 'LLMParse']) {
         assert.ok(w[ns] && typeof w[ns] === 'object', `${page} 里 window.${ns} 就绪（模块加载顺序正确）`);
       }
       assert.ok(w.LLMClient && typeof w.LLMClient === 'object', `${page} 里 window.LLMClient 就绪`);
-      assert.equal(Object.keys(w.LLMClient).length, 30, 'facade 键数与拆分前一致 + F59 新增 TASK_LIST_PROMPT / LEGACY_TASK_LIST_PROMPT 两键');
+      assert.equal(Object.keys(w.LLMClient).length, 42, 'facade 键数 = 原 30 键 + 12 个多提供商/模型目录/联网搜索接口');
       // 页面自己的逻辑也要在（说明 popup 六件套 / options.js 也按顺序跑完了）
       assert.equal(typeof w[ownFn], 'function', `${page} 的 ${ownFn} 已定义`);
       const bad = errors.filter((e) => /SyntaxError|Could not load script|already been declared/.test(e));

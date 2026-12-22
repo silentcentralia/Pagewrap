@@ -106,17 +106,35 @@ function endSummaryFrame(tabId = panelTabId, ok = false) {
 // 生成期间通过 LLMClient.onStage 回调分阶段显示进度（打包文本/调用 LLM/降级/解析），
 // 等待秒数 + 尝试计数 + 端点/模型回显 + 取消按钮，让"正在等 LLM"可感知、可中止。
 async function generateSummary() {
-  if (!currentCapture) { showSummaryStatus('请先抓取内容', 'error'); return; } // Bug 1 守卫：摘要需先有抓取
-  if (!currentCapture.text) { showSummaryStatus('未能提取页面文本', 'error'); return; }
+  if (isTabBusy('summary', panelTabId) || isTabBusy('capture', panelTabId)) return;
+  const initTabId = panelTabId;
+  if (currentCapture && !currentCapture.text) { showSummaryStatus('未能提取页面文本', 'error', initTabId); return; }
+  const llm = await LLMClient.loadConfig();
+  const llmReady = typeof LLMClient.isConfigReady === 'function'
+    ? LLMClient.isConfigReady(llm)
+    : !!(llm.apiBase && llm.apiKey && llm.model);
+  if (!llmReady) { showSummaryStatus('请先在设置页配置 LLM', 'error', initTabId); return; }
+
+  // 未抓取时自动按「主要内容」模式抓取（不先展开抓取卡，避免随后的摘要展开造成闪动）
+  let targetCapture = currentCapture;
+  if (!targetCapture) {
+    showSummaryStatus('正在自动抓取主要内容…', 'loading', initTabId);
+    const captured = await capturePage('main', { autoExpand: false });
+    if (!captured) {
+      const capErr = panelUiOf(initTabId).badges.capture && panelUiOf(initTabId).badges.capture.text;
+      showSummaryStatus(capErr || '自动抓取失败，无法生成摘要', 'error', initTabId);
+      return;
+    }
+    targetCapture = (panelShows(initTabId) && currentCapture) ? currentCapture : captured;
+  }
+  if (!targetCapture.text) { showSummaryStatus('未能提取页面文本', 'error', captureOwnerTabId(targetCapture)); return; }
   // F57 归属：本次摘要（进度/状态/结果/取消）属于这份抓取所在的 tab。
   // 生成期间用户切走：结果归档回原 tab，进度与错误绝不写进当前展示的别人面板。
-  const ownerTabId = captureOwnerTabId(currentCapture);
-  const llm = await LLMClient.loadConfig();
-  if (!llm.apiBase || !llm.apiKey || !llm.model) { showSummaryStatus('请先在设置页配置 LLM', 'error'); return; }
+  const ownerTabId = captureOwnerTabId(targetCapture);
   // F39 字段快捷选择（per-tab）：以设置页字段为底，把本页勾选态覆盖到 enabled——只影响本次摘要，
   // 不改设置页存储（llm 是 loadConfig 新对象，改 fields 不落 storage）。全部未勾选时由
   // LLMClient.summarize 抛「没有启用的摘要字段」，走下方 catch 分类提示。
-  if (window.currentFieldSel) {
+  if (window.currentFieldSel && panelShows(ownerTabId)) {
     const nextFields = {};
     for (const [k, f] of Object.entries(llm.fields)) {
       nextFields[k] = { ...f, enabled: k in currentFieldSel ? !!currentFieldSel[k] : f.enabled !== false };
@@ -131,7 +149,7 @@ async function generateSummary() {
   // await 期间用户可能切走标签页 / 重抓取 / 侧栏缓存恢复到其它页——此时 currentCapture 会指向
   // 新的对象（或为 null）。结果返回后若面板主人已换人，不能把结果写进当前全局 currentSummary
   // 去「串页」，而归档回发起页（切回该页时由 sidepanel 恢复，无需重总结）。
-  const sceneCapture = currentCapture;
+  const sceneCapture = targetCapture;
   beginSummaryFrame(sceneCapture, ownerTabId); // F58：点击「生成摘要」立即切到摘要卡（正文区先放生成中占位）
   // 新任务：重置本次历史记录、恢复取消按钮（状态栏内）；失败详情盒默认隐藏
   summaryProg.begin(ownerTabId);

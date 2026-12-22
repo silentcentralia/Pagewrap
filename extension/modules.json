@@ -23,8 +23,9 @@
       ]
     },
     "llm": {
-      "comment": "本地 LLM 客户端库（popup / sidepanel / options 共用；对外只暴露 window.LLMClient facade，模块间走 LLMConfig/LLMPrompt/LLMHttp/LLMParse 命名空间）",
+      "comment": "本地 LLM 客户端库（popup / sidepanel / options 共用；对外只暴露 window.LLMClient facade，模块间走 LLMProviders/LLMConfig/LLMPrompt/LLMHttp/LLMParse 命名空间）",
       "files": [
+        "llm-providers.js",
         "llm-config.js",
         "llm-prompt.js",
         "llm-http.js",

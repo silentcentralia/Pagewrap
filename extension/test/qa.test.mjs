@@ -757,3 +757,77 @@ test('底部问答舱：卡片保持 .section 默认外观（只加 margin-top:a
     assert.ok(!html.includes('qa-merged'), f + '：无合体态（qa-merged）规则残留');
   }
 });
+
+// ---- 自动抓取 + 问答联网搜索开关 ----
+test('未抓取时提问：自动按「主要内容」抓取后直接回答；抓取失败保留输入问题；空问题不触发抓取', async () => {
+  const captureMsgs = [];
+  const env = makeEnv({
+    storage: { llm: CFG },
+    fetchMocks: [{
+      match: (u) => /\/chat\/completions$/.test(u),
+      response: { ok: true, status: 200, headers: { 'content-type': 'application/json' }, json: { choices: [{ message: { content: '自动抓取后的回答' } }] } },
+    }],
+  });
+  env.window.chrome.tabs.sendMessage = async (tabId, msg) => {
+    captureMsgs.push(msg);
+    return { success: true, data: { html: '<p>正文内容</p>', text: '正文内容', title: '测试页', url: 'https://a.test/', meta: {} } };
+  };
+  const win = await bootPopup(env);
+  assert.equal(win.document.getElementById('qaSendBtn').disabled, false, '未抓取时提问按钮可用');
+
+  // 空输入不触发抓取
+  win.document.getElementById('qaInput').value = '   ';
+  await win.askQa();
+  assert.equal(captureMsgs.length, 0, '空问题不触发自动抓取');
+
+  // 填写问题后点击提问 → 自动 main 抓取 → 回答并展开问答卡
+  win.document.getElementById('qaInput').value = '文章讲了什么？';
+  await win.askQa();
+  assert.equal(captureMsgs.length, 1);
+  assert.equal(captureMsgs[0].mode, 'main', '默认以主要内容（main）模式抓取');
+  assert.ok(win.document.getElementById('qaMessages').textContent.includes('自动抓取后的回答'));
+  assert.equal(win.document.getElementById('qaBody').classList.contains('expanded'), true, '最终展开问答卡');
+  assert.equal(win.document.getElementById('captureBody').classList.contains('expanded'), false, '抓取卡不抢展开');
+
+  // 自动抓取失败 → 保留用户打好的问题，不吞字
+  const envFail = makeEnv({ storage: { llm: CFG } });
+  envFail.window.chrome.tabs.sendMessage = async () => ({ success: false, error: '无法抓取' });
+  const winFail = await bootPopup(envFail);
+  winFail.document.getElementById('qaInput').value = '别丢掉我的问题';
+  await winFail.askQa();
+  assert.equal(winFail.document.getElementById('qaInput').value, '别丢掉我的问题', '自动抓取失败保留输入框文本');
+  assert.match(winFail.document.getElementById('qaStatusText').textContent, /无法抓取|抓取失败/);
+});
+
+test('问答联网搜索开关：点「联网」后 DeepSeek 请求附带 deepseek_web_search 且系统提示附带联网规则', async () => {
+  const sentBodies = [];
+  const env = makeEnv({
+    storage: {
+      llm: {
+        activeProfileId: 'ds',
+        profiles: [{ id: 'ds', presetId: 'deepseek', name: 'DeepSeek', apiBase: 'https://api.deepseek.com', apiKey: 'sk-ds', model: 'deepseek-flash', webSearch: false, extraBody: '' }],
+      },
+    },
+    fetchMocks: [{
+      match: (u) => /\/chat\/completions$/.test(u),
+      response: (u, init) => {
+        sentBodies.push(JSON.parse(init.body));
+        return { ok: true, status: 200, headers: { 'content-type': 'application/json' }, json: { choices: [{ message: { content: '联网回答' } }] } };
+      },
+    }],
+  });
+  const win = await bootPopup(env);
+  markQaCaptured(win);
+  const wsBtn = win.document.getElementById('qaWebSearchBtn');
+  assert.ok(wsBtn, '存在联网开关按钮');
+  assert.equal(wsBtn.classList.contains('on'), false, '默认关闭');
+  wsBtn.click();
+  assert.equal(wsBtn.classList.contains('on'), true, '点击后开启');
+  assert.equal(wsBtn.getAttribute('aria-pressed'), 'true');
+
+  win.document.getElementById('qaInput').value = '查一下最新进展';
+  await win.askQa();
+  assert.ok(sentBodies.length >= 1);
+  assert.deepEqual(sentBodies[0].tools, [{ type: 'deepseek_web_search', name: 'deepseek_web_search' }], 'DeepSeek 附带内置联网搜索工具');
+  assert.ok(sentBodies[0].messages[0].content.includes('补充（联网搜索）'), '开启联网时系统提示附带联网标注规则');
+});

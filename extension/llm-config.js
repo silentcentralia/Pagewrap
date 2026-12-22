@@ -137,16 +137,105 @@
     return sanitizeFields(input);
   }
 
+  // ---- 多提供商配置（profiles）与旧单配置兼容 ----
+  function newProfileId() {
+    return 'p_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
+  }
+
+  function sanitizeModelList(list) {
+    if (!Array.isArray(list)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const m of list) {
+      const s = String(m || '').trim();
+      if (!s || seen.has(s)) continue;
+      seen.add(s);
+      out.push(s);
+      if (out.length >= 300) break;
+    }
+    return out;
+  }
+
+  function createProfile(presetId, overrides = {}) {
+    const preset = LLMProviders.getPreset(presetId);
+    const id = String(overrides.id || '').trim() || newProfileId();
+    return {
+      id,
+      presetId: preset.id,
+      name: String(overrides.name != null ? overrides.name : preset.name).trim() || preset.name,
+      apiBase: String(overrides.apiBase != null ? overrides.apiBase : preset.apiBase).trim(),
+      apiKey: overrides.apiKey != null ? String(overrides.apiKey) : '',
+      model: String(overrides.model != null ? overrides.model : preset.defaultModel).trim(),
+      models: sanitizeModelList(overrides.models),
+      webSearch: !!overrides.webSearch,
+      extraBody: typeof overrides.extraBody === 'string' ? overrides.extraBody : '',
+    };
+  }
+
+  function sanitizeProfile(raw, idx) {
+    const r = raw && typeof raw === 'object' ? raw : {};
+    const apiBase = String(r.apiBase || '').trim();
+    const preset = r.presetId ? LLMProviders.getPreset(r.presetId) : LLMProviders.detectPresetByBase(apiBase);
+    return {
+      id: String(r.id || '').trim() || ('p_' + idx),
+      presetId: preset.id,
+      name: String(r.name || '').trim() || (apiBase ? preset.name : '默认配置'),
+      apiBase,
+      apiKey: r.apiKey != null ? String(r.apiKey) : '',
+      model: String(r.model || '').trim(),
+      models: sanitizeModelList(r.models),
+      webSearch: !!r.webSearch,
+      extraBody: typeof r.extraBody === 'string' ? r.extraBody : '',
+    };
+  }
+
+  function normalizeProfiles(stored) {
+    const s = stored && typeof stored === 'object' ? stored : {};
+    let profiles;
+    if (Array.isArray(s.profiles) && s.profiles.length) {
+      const seen = new Set();
+      profiles = [];
+      for (let i = 0; i < s.profiles.length && profiles.length < 30; i++) {
+        const p = sanitizeProfile(s.profiles[i], i + 1);
+        if (seen.has(p.id)) p.id = p.id + '_' + (i + 1);
+        seen.add(p.id);
+        profiles.push(p);
+      }
+    } else {
+      const base = String(s.apiBase || '').trim();
+      const detected = s.providerId ? LLMProviders.getPreset(s.providerId) : LLMProviders.detectPresetByBase(base);
+      profiles = [sanitizeProfile({
+        id: 'default',
+        presetId: detected.id,
+        name: base ? detected.name : '默认配置',
+        apiBase: base,
+        apiKey: s.apiKey != null ? String(s.apiKey) : '',
+        model: String(s.model || '').trim(),
+        models: [],
+        webSearch: !!s.webSearch,
+        extraBody: typeof s.extraBody === 'string' ? s.extraBody : '',
+      }, 1)];
+    }
+    const active = profiles.find((p) => p.id === s.activeProfileId) || profiles[0];
+    return { profiles, activeProfileId: active.id, active };
+  }
+
   // ---- chrome.storage.local 读写 LLM 配置 ----
   async function loadConfig() {
     const stored = (await chrome.storage.local.get(STORAGE_KEY))[STORAGE_KEY] || {};
     const fields = safeParseFields(stored.fields);
     migrateDefaultOutlinePrompt(stored, fields);
     migrateTaskListPrompt(stored, fields);
+    const { profiles, activeProfileId, active } = normalizeProfiles(stored);
     return {
-      apiBase: stored.apiBase || '',
-      apiKey: stored.apiKey || '',
-      model: stored.model || '',
+      apiBase: active.apiBase,
+      apiKey: active.apiKey,
+      model: active.model,
+      providerId: active.presetId,
+      webSearch: !!active.webSearch,
+      extraBody: active.extraBody || '',
+      activeProfileId,
+      profiles,
       fields,
     };
   }
@@ -180,14 +269,33 @@
   }
 
   async function saveConfig(cfg) {
+    const src = cfg && typeof cfg === 'object' ? cfg : {};
+    const { profiles, activeProfileId, active } = normalizeProfiles(src);
     await chrome.storage.local.set({
       [STORAGE_KEY]: {
-        apiBase: String(cfg.apiBase || '').trim(),
-        apiKey: String(cfg.apiKey || ''),
-        model: String(cfg.model || '').trim(),
-        fields: sanitizeFields(cfg.fields),
+        apiBase: active.apiBase,
+        apiKey: active.apiKey,
+        model: active.model,
+        providerId: active.presetId,
+        webSearch: !!active.webSearch,
+        extraBody: active.extraBody || '',
+        activeProfileId,
+        profiles,
+        fields: sanitizeFields(src.fields),
       },
     });
+  }
+
+  async function setActiveProfile(profileId) {
+    const current = await loadConfig();
+    const target = current.profiles.find((p) => p.id === profileId);
+    if (!target) return current;
+    await saveConfig({
+      profiles: current.profiles,
+      activeProfileId: target.id,
+      fields: current.fields,
+    });
+    return loadConfig();
   }
 
   // ---- 模块导出：本文件全部顶层声明挂到命名空间；跨文件引用一律走 LLMConfig.xxx ----
@@ -213,10 +321,13 @@
     DEFAULT_LLM_TIMEOUT_MS,
     sanitizeFields,
     safeParseFields,
+    createProfile,
+    normalizeProfiles,
     loadConfig,
     migrateDefaultOutlinePrompt,
     migrateTaskListPrompt,
     saveConfig,
+    setActiveProfile,
     MAX_PROMPT,
     MAX_LABEL,
   };

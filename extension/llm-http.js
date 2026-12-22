@@ -38,7 +38,8 @@
   // 缺头则是硬 400。（稳定 id 的传递：summarize 一次调用内降级重试共用一个；
   // 问答由 popup 存在会话对象上，同一对话的各轮共用。）
   function chatHeaders(base, key, sessionId) {
-    const headers = { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` };
+    const headers = { 'Content-Type': 'application/json' };
+    if (key) headers.Authorization = `Bearer ${key}`;
     if (isOpencodeEndpoint(base)) headers['x-opencode-session'] = sessionId || newSessionId();
     return headers;
   }
@@ -56,13 +57,13 @@
     }
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
+      const payload = { ...(opts.extraBody || {}), model, messages };
+      if (opts.responseFormat) payload.response_format = opts.responseFormat;
       const res = await fetch(buildChatUrl(base), {
         method: 'POST',
         headers: chatHeaders(base, key, opts.sessionId),
         signal: ctrl.signal,
-        body: JSON.stringify(opts.responseFormat
-          ? { model, messages, response_format: opts.responseFormat }
-          : { model, messages }),
+        body: JSON.stringify(payload),
       });
       if (!res.ok) {
         const text = await res.text().catch(() => '');
@@ -121,7 +122,7 @@
       const { mode, msgs, fmt } = attempts[i];
       onStage?.('llm', { attempt: i + 1, total: attempts.length, mode, base, model });
       try {
-        return await callLLM(base, key, model, msgs, { responseFormat: fmt, timeoutMs, signal: opts.signal, onFinishReason, sessionId: opts.sessionId });
+        return await callLLM(base, key, model, msgs, { responseFormat: fmt, timeoutMs, signal: opts.signal, onFinishReason, sessionId: opts.sessionId, extraBody: opts.extraBody });
       } catch (e) {
         lastErr = e;
         // 只有「端点以 400/422 明确拒绝该响应格式」才降级重试；超时/网络/取消/5xx 直接抛出。
@@ -152,11 +153,12 @@
     }
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
+      const payload = { ...(opts.extraBody || {}), model, messages, stream: true };
       const res = await fetch(buildChatUrl(base), {
         method: 'POST',
         headers: chatHeaders(base, key, opts.sessionId),
         signal: ctrl.signal,
-        body: JSON.stringify({ model, messages, stream: true }),
+        body: JSON.stringify(payload),
       });
       if (!res.ok) {
         const text = await res.text().catch(() => '');

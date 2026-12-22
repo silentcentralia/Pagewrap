@@ -169,6 +169,10 @@ var copyLink = document.getElementById('copyLink');
 // 摘要元素
 var summaryBtn = document.getElementById('summaryBtn');
 
+var llmProfileBar = document.getElementById('llmProfileBar');
+
+var panelLlmSelect = document.getElementById('panelLlmSelect');
+
 var summarySection = document.getElementById('summarySection');
 
 var summaryFields = document.getElementById('summaryFields');
@@ -204,6 +208,8 @@ var qaCancelBtn = document.getElementById('qaCancelBtn');
 var qaInput = document.getElementById('qaInput');
 
 var qaSendBtn = document.getElementById('qaSendBtn');
+
+var qaWebSearchBtn = document.getElementById('qaWebSearchBtn');
 
 var qaNewBtn = document.getElementById('qaNewBtn');
 
@@ -271,7 +277,58 @@ function newPanelUiState() {
     aborts: {},          // {summary: AbortController, qa: AbortController} 进行中任务的「取消」句柄
     summaryLlmMs: 0,     // 该 tab 最近一次摘要的 LLM 用时（并发生成时不能共享一个全局值）
     summaryPendingCapture: null, // 正在生成摘要的那份抓取对象（场景令牌）：摘要卡在生成期间也按「可展开」处理（F58）
+    qaWebSearch: null,   // 该 tab 的联网搜索覆盖态：null = 跟随当前 LLM 配置默认，boolean = 本页覆盖
   };
+}
+
+var activeLlmProfileMeta = { webSearch: false, wsSupported: false, wsHint: '', providerName: '' };
+
+function effectiveQaWebSearch(tabId = panelTabId) {
+  const ui = panelUiOf(tabId);
+  return typeof ui.qaWebSearch === 'boolean' ? ui.qaWebSearch : !!activeLlmProfileMeta.webSearch;
+}
+
+function syncQaWebSearchBtn(tabId = panelTabId) {
+  if (!qaWebSearchBtn || !panelShows(tabId)) return;
+  const on = effectiveQaWebSearch(tabId);
+  qaWebSearchBtn.classList.toggle('on', on);
+  qaWebSearchBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+  const suffix = activeLlmProfileMeta.wsHint ? `（${activeLlmProfileMeta.wsHint}）` : '';
+  qaWebSearchBtn.title = (on ? '已开启问答联网搜索' : '开启问答联网搜索') + suffix;
+}
+
+async function refreshPanelLlmUi() {
+  if (!window.LLMClient || typeof LLMClient.loadConfig !== 'function') return;
+  try {
+    const llm = await LLMClient.loadConfig();
+    const profiles = llm.profiles || [];
+    const ws = typeof LLMClient.webSearchPayloadFor === 'function'
+      ? LLMClient.webSearchPayloadFor(llm)
+      : { supported: false, hint: '' };
+    const active = profiles.find((p) => p.id === llm.activeProfileId) || profiles[0];
+    activeLlmProfileMeta = {
+      webSearch: !!llm.webSearch,
+      wsSupported: !!ws.supported,
+      wsHint: ws.hint || '',
+      providerName: (active && active.name) || '',
+    };
+    if (llmProfileBar && panelLlmSelect) {
+      if (profiles.length > 1) {
+        panelLlmSelect.innerHTML = '';
+        for (const p of profiles) {
+          const opt = document.createElement('option');
+          opt.value = p.id;
+          opt.textContent = p.model ? `${p.name} · ${p.model}` : p.name;
+          if (p.id === llm.activeProfileId) opt.selected = true;
+          panelLlmSelect.appendChild(opt);
+        }
+        llmProfileBar.style.display = 'flex';
+      } else {
+        llmProfileBar.style.display = 'none';
+      }
+    }
+    syncQaWebSearchBtn(panelTabId);
+  } catch (_) { /* 读取配置失败不阻塞面板 */ }
 }
 
 function panelUiKey(tabId) { return tabId == null ? 0 : tabId; }
@@ -491,13 +548,13 @@ function setTabBusy(kind, tabId, busy) {
 
 function isTabBusy(kind, tabId = panelTabId) { return !!panelUiOf(tabId).busy[kind]; }
 
-/** 由「当前抓取 + 该 tab 的忙标记」推导出的控件态（切 tab 复原时重算，不逐处快照禁用标志） */
+/** 由「该 tab 的忙标记」推导出的控件态（未抓取时摘要/提问也可点，点击会自动按主要内容抓取） */
 function applyBusyDom(tabId) {
   const ui = panelUiOf(tabId);
-  summaryBtn.disabled = !currentCapture || !!ui.busy.summary;
+  summaryBtn.disabled = !!ui.busy.summary || !!ui.busy.capture;
   qaStreaming = !!ui.busy.qa; // 全局镜像 = 当前展示 tab 的忙标记（旧代码直接读写这个变量）
   qaInput.disabled = !!ui.busy.qa;
-  qaSendBtn.disabled = !currentCapture || !!ui.busy.qa;
+  qaSendBtn.disabled = !!ui.busy.qa || !!ui.busy.capture;
   saveBtn.disabled = !!ui.busy.upload;
   saveBtn.textContent = ui.busy.upload ? '正在上传…' : '保存并生成链接';
 }
@@ -582,6 +639,7 @@ function applyPanelUiState(tabId) {
   if (qaInput) qaInput.value = ui.qaDraft || '';
   if (ui.shareUrl) showResult(ui.shareUrl); else hideResult();
   applyBusyDom(tabId);
+  syncQaWebSearchBtn(tabId);
   for (const kind of PROG_KINDS) {
     renderBadgeDom(kind, tabId);
     renderProgDom(kind, tabId); // 取消按钮 / 失败详情盒 / 历史 / 运行中计时器（须晚于徽章文案）

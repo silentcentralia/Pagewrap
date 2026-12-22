@@ -284,27 +284,26 @@ test('顶栏高度：--strip-h=46px（45px 不够放 30px 按钮 + 上下 8px）
   assert.ok(ruleText('.account-strip').includes('flex: 0 0 auto'), '账户条不参与 flex 收缩（防 2026-09-25 那类压矮）');
 });
 
-test('「生成摘要」抓取前无背景、抓取后品牌浅绿底（与抓取方式选中态同款）', async () => {
+test('「生成摘要」空闲时可用且呈品牌浅绿底，生成中/抓取中禁用回透明底', async () => {
   for (const f of ['popup.html', 'sidepanel.html']) {
     const html = readExtFile(f);
     const m = html.match(/#summaryBtn:not\(:disabled\)\s*\{[\s\S]*?\}/);
     assert.ok(m, f + ' 存在 #summaryBtn:not(:disabled) 规则');
-    assert.ok(m[0].includes('background: var(--brand-1)'), f + '：抓取后品牌浅绿底');
+    assert.ok(m[0].includes('background: var(--brand-1)'), f + '：可用态品牌浅绿底');
     assert.ok(m[0].includes('color: var(--brand-ink-soft)'), f + '：品牌字色（与抓取方式选中态一致）');
     assert.ok(m[0].includes('border-color: transparent'), f + '：去描边');
     assert.ok(m[0].includes('font-weight: 600'), f + '：加粗强调');
-    // 抓取前 = 无背景：禁用态规则不能带实色底（含 hover）
     const dis = html.match(/\.option-btn:disabled:hover\s*\{[\s\S]*?\}/);
-    assert.ok(dis && dis[0].includes('background: transparent'), f + '：禁用态 hover 也不浮出白底（抓取前保持无背景）');
+    assert.ok(dis && dis[0].includes('background: transparent'), f + '：禁用态 hover 也不浮出白底');
     assert.ok(/\.option-btn\s*\{[\s\S]*?background: transparent/.test(html), f + '：.option-btn 基底透明');
   }
-  // 行为面：按钮可用性就是「是否已抓取」，两态由 :not(:disabled) 自动切换
   const env = makeEnv({ storage: {} });
   const win = await bootPopup(env);
-  assert.equal(win.document.getElementById('summaryBtn').disabled, true, '未抓取：禁用 → 无背景');
-  win.currentCapture = { html: '<p>x</p>', mode: 'main', title: 't', url: 'https://a.test/', text: 'x', meta: {} };
-  win.showCapturedContent();
-  assert.equal(win.document.getElementById('summaryBtn').disabled, false, '抓取后：启用 → 品牌浅绿底');
+  assert.equal(win.document.getElementById('summaryBtn').disabled, false, '未抓取时也可点击（点击会自动按主要内容抓取）');
+  win.setTabBusy('summary', win.panelTabId, true);
+  assert.equal(win.document.getElementById('summaryBtn').disabled, true, '生成中禁用 → 透明无背景');
+  win.setTabBusy('summary', win.panelTabId, false);
+  assert.equal(win.document.getElementById('summaryBtn').disabled, false, '完成后恢复可用 → 品牌浅绿底');
 });
 
 test('折叠状态记忆：currentExpandedFrameId 报告当前展开项；restoreExpandedFrame 还原 / null 收起全部', async () => {
@@ -734,24 +733,82 @@ test("C2 未配置 serverUrl 点保存 → 走默认地址上传（不再拦「�
 
 // ---- Bug 修复回归（2026-08-05）：summaryBtn 需先抓取才可点；/api/summarize 请求超时不无限 loading ----
 
-test("P5 summaryBtn 初始禁用；抓取后启用；未抓取直接调 generateSummary 提示先抓取", async () => {
-  const env = makeEnv({ storage: { serverUrl: "https://w.test", includeImages: false, authToken: "T", authUsername: "u" } });
-  env.window.chrome.tabs.sendMessage = async () => ({ success: true, data: FIXTURE });
+test("P5 未抓取时 summaryBtn 初始可用；点生成摘要自动以 main（主要内容）模式抓取并接着生成摘要", async () => {
+  const sentMsgs = [];
+  const env = makeEnv({ storage: { serverUrl: "https://w.test", includeImages: false, authToken: "T", llm: LLM_CFG } });
+  env.window.chrome.tabs.sendMessage = async (tabId, msg) => {
+    sentMsgs.push(msg);
+    return { success: true, data: { ...FIXTURE } };
+  };
+  env.window.fetch = async () => ({
+    ok: true, status: 200,
+    json: async () => ({ choices: [{ message: { content: JSON.stringify({ summary: "自动抓取摘要", outline: "## 标题", key_points: ["要点1"] }) } }] }),
+  });
   const win = await bootPopup(env);
-  assert.equal(win.document.getElementById("summaryBtn").disabled, true, "初始禁用（无抓取不可摘要）");
-  win.document.getElementById("captureMain").click();
-  await new Promise((r) => setTimeout(r, 0));
-  assert.equal(win.document.getElementById("summaryBtn").disabled, false, "抓取后启用");
+  assert.equal(win.document.getElementById("summaryBtn").disabled, false, "未抓取时即可点击生成摘要");
+  assert.equal(win.currentCapture, null);
+  await win.generateSummary();
+  assert.equal(sentMsgs.length, 1, "自动发起一次抓取消息");
+  assert.equal(sentMsgs[0].action, "capture");
+  assert.equal(sentMsgs[0].mode, "main", "默认使用主要内容（main）模式抓取");
+  assert.ok(win.currentCapture && win.currentCapture.mode === "main", "抓取结果落入 currentCapture");
+  assert.equal(win.currentSummary && win.currentSummary.fields.summary, "自动抓取摘要", "抓取后无缝生成摘要");
+  assert.equal(win.document.getElementById("summaryBody").classList.contains("expanded"), true, "最终展开摘要卡而非停在抓取卡");
+  assert.equal(win.document.getElementById("captureBody").classList.contains("expanded"), false, "抓取卡不抢展开焦点");
 });
 
-test("P5b 未抓取直接调 generateSummary → 提示请先抓取，不进入抓取/LLM 流程", async () => {
+test("P5b 未抓取且未配置 LLM 时点生成摘要 → 立即提示先配置 LLM，不浪费时间自动抓取；自动抓取失败则不调 LLM", async () => {
+  let captureCalled = false;
   let fetchCalled = false;
   const env = makeEnv({ storage: { serverUrl: "https://w.test", authToken: "T" } });
+  env.window.chrome.tabs.sendMessage = async () => { captureCalled = true; return { success: true, data: FIXTURE }; };
   env.window.fetch = async () => { fetchCalled = true; return { ok: true, status: 200, json: async () => ({}) }; };
   const win = await bootPopup(env);
   await win.generateSummary();
-  assert.match(win.document.getElementById("summaryStatus").textContent, /先抓取/);
-  assert.equal(fetchCalled, false, "守卫应阻止 LLM 请求");
+  assert.match(win.document.getElementById("summaryStatus").textContent, /配置 LLM/);
+  assert.equal(captureCalled, false, "未配 LLM 不必白抓网页");
+  assert.equal(fetchCalled, false, "未配 LLM 不发请求");
+
+  // 已配 LLM 但自动抓取失败 → 提示失败、不发 LLM 请求
+  const env2 = makeEnv({ storage: { llm: LLM_CFG } });
+  let fetchCalled2 = false;
+  env2.window.chrome.tabs.sendMessage = async () => ({ success: false, error: "页面受限" });
+  env2.window.fetch = async () => { fetchCalled2 = true; return { ok: true, status: 200, json: async () => ({}) }; };
+  const win2 = await bootPopup(env2);
+  await win2.generateSummary();
+  assert.match(win2.document.getElementById("summaryStatus").textContent, /页面受限|抓取失败/);
+  assert.equal(fetchCalled2, false, "自动抓取失败后不调 LLM");
+});
+
+test("面板多平台快捷切换：单配置隐藏、≥2 配置显示且一键切换生效", async () => {
+  const envSingle = makeEnv({ storage: { llm: LLM_CFG } });
+  const winSingle = await bootPopup(envSingle);
+  assert.equal(winSingle.document.getElementById("llmProfileBar").style.display, "none", "单配置时隐藏快捷切换栏");
+
+  const multi = {
+    activeProfileId: "p1",
+    profiles: [
+      { id: "p1", presetId: "openai", name: "OpenAI", apiBase: "https://api.openai.com/v1", apiKey: "sk-1", model: "gpt-4o-mini", webSearch: false, extraBody: "" },
+      { id: "p2", presetId: "deepseek", name: "DeepSeek", apiBase: "https://api.deepseek.com", apiKey: "sk-2", model: "deepseek-flash", webSearch: true, extraBody: "" },
+    ],
+    fields: LLM_CFG.fields,
+  };
+  const envMulti = makeEnv({ storage: { llm: multi } });
+  const winMulti = await bootPopup(envMulti);
+  const bar = winMulti.document.getElementById("llmProfileBar");
+  const sel = winMulti.document.getElementById("panelLlmSelect");
+  assert.equal(bar.style.display, "flex", "多配置时显示快捷切换栏");
+  assert.equal(sel.options.length, 2);
+  assert.equal(sel.value, "p1");
+  assert.equal(winMulti.document.getElementById("qaWebSearchBtn").classList.contains("on"), false, "初始 OpenAI 配置默认不联网");
+
+  sel.value = "p2";
+  sel.dispatchEvent(new envMulti.window.Event("change", { bubbles: true }));
+  await new Promise((r) => setTimeout(r, 20));
+  const saved = envMulti.storageMap.get("llm");
+  assert.equal(saved.activeProfileId, "p2", "切换后写入 activeProfileId");
+  assert.equal(saved.apiBase, "https://api.deepseek.com", "顶层镜像同步更新为 DeepSeek");
+  assert.equal(winMulti.document.getElementById("qaWebSearchBtn").classList.contains("on"), true, "切到默认开启联网的 DeepSeek 后问答联网按钮同步亮起");
 });
 
 test("P6 generateSummary 请求超时 → 提示摘要生成超时（不无限 loading）", async () => {

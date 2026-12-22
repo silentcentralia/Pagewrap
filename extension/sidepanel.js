@@ -140,13 +140,10 @@ function resetPanelForNewTab() {
   window.currentQa = null; // 每个 tab 只有自己的对话（F37）：无缓存 tab 一并清问答
   window.currentFieldSel = null; // F39 无缓存 tab 字段选择回默认（下次抓取渲染时跟随设置页 enabled）
 
-  const setDisabled = (id, v) => { const el = document.getElementById(id); if (el) el.disabled = v; };
   const setDisplay = (id, v) => { const el = document.getElementById(id); if (el) el.style.display = v; };
   setDisplay('previewPane', 'none');
   setDisplay('fieldQuick', 'none'); // F39 字段快捷选择随摘要一并隐藏
-  // 保存按钮顶部常驻（2026-09-20）：不随切页禁用——未抓取时点击由 saveShare 提示「请先抓取内容」
-  setDisabled('summaryBtn', true);
-  setDisabled('qaSendBtn', true);
+  // 保存/摘要/提问按钮在未抓取态均保持可点击（摘要/提问会自动按主要内容抓取；禁用态统一由 applyBusyDom 决定）
 
   const summaryFields = document.getElementById('summaryFields');
   if (summaryFields) summaryFields.innerHTML = '';

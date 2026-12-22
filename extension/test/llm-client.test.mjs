@@ -947,3 +947,150 @@ test('F38 testConnection: opencode 端点带会话头（设置页「测试连接
   await C.testConnection({ ...OPENCODE_CFG });
   assert.ok(seen[0], '测试连接同样带会话头');
 });
+
+// ---- 多平台预设 / /models 拉取 / models.dev 参考目录 / 联网搜索与额外 JSON 参数 ----
+test('LLMProviders: 主流平台识别与各平台联网搜索参数映射', () => {
+  const env = makeEnv({});
+  const C = loadClient(env);
+  assert.ok(C.PROVIDERS.length >= 10, '内置至少 10 个主流平台预设');
+  assert.equal(C.detectPresetByBase('https://api.deepseek.com').id, 'deepseek');
+  assert.equal(C.detectPresetByBase('https://dashscope.aliyuncs.com/compatible-mode/v1').id, 'qwen');
+  assert.equal(C.detectPresetByBase('http://localhost:11434/v1').id, 'ollama');
+
+  jsonEq(C.webSearchPayloadFor({ providerId: 'deepseek' }).body, { tools: [{ type: 'deepseek_web_search', name: 'deepseek_web_search' }] });
+  jsonEq(C.webSearchPayloadFor({ providerId: 'qwen' }).body, { enable_search: true });
+  jsonEq(C.webSearchPayloadFor({ providerId: 'openrouter' }).body, { plugins: [{ id: 'web' }] });
+  jsonEq(C.webSearchPayloadFor({ providerId: 'openai' }).body, { tools: [{ type: 'web_search' }] });
+  jsonEq(C.webSearchPayloadFor({ providerId: 'zhipu' }).body, { tools: [{ type: 'web_search', web_search: { enable: true } }] });
+  jsonEq(C.webSearchPayloadFor({ providerId: 'xai' }).body, { search_parameters: { mode: 'auto' } });
+  assert.equal(C.webSearchPayloadFor({ providerId: 'custom', apiBase: 'https://my.proxy/v1' }).supported, false);
+  // 即使选了 custom 但填了 DeepSeek 官方地址，也能自动识别联网参数
+  jsonEq(C.webSearchPayloadFor({ providerId: 'custom', apiBase: 'https://api.deepseek.com/v1' }).body, { tools: [{ type: 'deepseek_web_search', name: 'deepseek_web_search' }] });
+});
+
+test('Ollama 本地端点可免 API Key；远程端点仍要求 API Key', async () => {
+  const env = makeEnv({});
+  const C = loadClient(env);
+  assert.equal(C.isConfigReady({ apiBase: 'http://localhost:11434/v1', apiKey: '', model: 'llama3.2' }), true);
+  assert.equal(C.isConfigReady({ apiBase: 'https://api.openai.com/v1', apiKey: '', model: 'gpt-4o-mini' }), false);
+
+  let sentHeaders = null;
+  env.window.fetch = async (url, init) => {
+    sentHeaders = init.headers;
+    return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: 'pong' } }] }) };
+  };
+  await C.testConnection({ apiBase: 'http://localhost:11434/v1', apiKey: '', model: 'llama3.2' });
+  assert.equal('Authorization' in sentHeaders, false, '无 key 时不发空 Bearer 头');
+});
+
+test('fetchProviderModels: 构造 /models 地址、去重排序并支持剥离 /chat/completions', async () => {
+  const env = makeEnv({});
+  const C = loadClient(env);
+  assert.equal(C.buildModelsUrl('https://api.openai.com/v1/chat/completions'), 'https://api.openai.com/v1/models');
+  assert.equal(C.buildModelsUrl('https://api.deepseek.com/'), 'https://api.deepseek.com/models');
+
+  let calledUrl = '', calledAuth = '';
+  env.window.fetch = async (url, init) => {
+    calledUrl = String(url);
+    calledAuth = init.headers.Authorization;
+    return { ok: true, status: 200, json: async () => ({ data: [{ id: 'z-model' }, { id: 'a-model' }, { id: 'a-model' }] }) };
+  };
+  const models = await C.fetchProviderModels('https://api.deepseek.com', 'sk-k');
+  assert.equal(calledUrl, 'https://api.deepseek.com/models');
+  assert.equal(calledAuth, 'Bearer sk-k');
+  jsonEq(models, ['a-model', 'z-model']);
+});
+
+test('fetchModelsDevCatalog: 优先读单平台分片、404 回退 api.json、结果写入本地缓存', async () => {
+  const env = makeEnv({});
+  const C = loadClient(env);
+  const urls = [];
+  env.window.fetch = async (url) => {
+    urls.push(String(url));
+    if (String(url).includes('/providers/deepseek.json')) {
+      return { ok: false, status: 404, json: async () => ({}) };
+    }
+    return {
+      ok: true, status: 200,
+      json: async () => ({
+        deepseek: {
+          id: 'deepseek',
+          api: 'https://api.deepseek.com',
+          models: { 'deepseek-flash': { id: 'deepseek-flash', name: 'DeepSeek Flash' }, 'deepseek-chat': { id: 'deepseek-chat', name: 'DeepSeek Chat' } },
+        },
+      }),
+    };
+  };
+  const first = await C.fetchModelsDevCatalog('deepseek');
+  assert.equal(first.fromCache, false);
+  jsonEq(first.models.map((m) => m.id), ['deepseek-chat', 'deepseek-flash']);
+  assert.equal(urls.length, 2, '分片 404 后回退全量 api.json');
+
+  // 第二次未传 force → 走本地缓存不再发请求
+  urls.length = 0;
+  const second = await C.fetchModelsDevCatalog('deepseek');
+  assert.equal(second.fromCache, true);
+  assert.equal(urls.length, 0, '命中 24h 本地缓存');
+});
+
+test('多平台 profiles 存储与切换 + 额外 JSON 参数合并与保留键保护', async () => {
+  const env = makeEnv({});
+  const C = loadClient(env);
+  const p1 = C.createProfile('openai', { id: 'p1', apiKey: 'sk-1' });
+  const p2 = C.createProfile('deepseek', { id: 'p2', apiKey: 'sk-2', model: 'deepseek-flash', webSearch: true, extraBody: '{"temperature":0.2,"model":"hack"}' });
+  await C.saveConfig({ profiles: [p1, p2], activeProfileId: 'p1', fields: CFG.fields });
+  let cfg = await C.loadConfig();
+  assert.equal(cfg.activeProfileId, 'p1');
+  assert.equal(cfg.apiBase, 'https://api.openai.com/v1');
+  assert.equal(cfg.profiles.length, 2);
+
+  cfg = await C.setActiveProfile('p2');
+  assert.equal(cfg.activeProfileId, 'p2');
+  assert.equal(cfg.apiBase, 'https://api.deepseek.com');
+  assert.equal(cfg.webSearch, true);
+
+  // buildRequestExtras：保护 model/messages/stream/response_format 不被 extraBody 覆盖
+  const { extraBodyObj, webSearchApplied } = C.buildRequestExtras(cfg, { useWebSearch: true });
+  assert.equal(webSearchApplied, true);
+  assert.equal(extraBodyObj.temperature, 0.2);
+  assert.equal('model' in extraBodyObj, false, '核心字段 model 被剥离，不能被 extraBody 篡改');
+  assert.ok(Array.isArray(extraBodyObj.tools));
+  assert.throws(() => C.parseExtraBody('{bad json'), /合法的 JSON/);
+});
+
+test('chat 联网搜索 400 自动降级（去掉联网参数重试一次），summarize 不发送联网参数', async () => {
+  const env = makeEnv({});
+  const C = loadClient(env);
+  const dsCfg = { ...CFG, providerId: 'deepseek', apiBase: 'https://api.deepseek.com', model: 'deepseek-chat', webSearch: true, extraBody: '{"temperature":0.3}' };
+
+  // summarize 不应带 tools（不开启联网搜索），但应保留用户显式 extraBody
+  const sumBodies = [];
+  env.window.fetch = async (url, init) => {
+    sumBodies.push(JSON.parse(init.body));
+    return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: JSON.stringify({ summary: 'S', outline: '## T', key_points: ['a'] }) } }] }) };
+  };
+  await C.summarize(dsCfg, 'article');
+  assert.equal(sumBodies[0].tools, undefined, 'summarize 不附加联网搜索参数');
+  assert.equal(sumBodies[0].temperature, 0.3, 'summarize 保留用户 extraBody');
+
+  // chat 开启联网时若端点因模型不支持工具返回 400 → 自动去掉 tools 重试一次并回调 onWebSearchFallback
+  const chatBodies = [];
+  let fellBack = false;
+  env.window.fetch = async (url, init) => {
+    const b = JSON.parse(init.body);
+    chatBodies.push(b);
+    if (b.tools) return { ok: false, status: 400, json: async () => ({}), text: async () => 'deepseek_web_search not supported for model' };
+    return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: '降级后的回答' } }] }) };
+  };
+  const ans = await C.chat(dsCfg, [{ role: 'user', content: 'hi' }], {
+    stream: false,
+    webSearch: true,
+    onWebSearchFallback: () => { fellBack = true; },
+  });
+  assert.equal(ans, '降级后的回答');
+  assert.equal(fellBack, true, '触发了联网降级回调');
+  assert.equal(chatBodies.length, 2);
+  assert.ok(chatBodies[0].tools, '第一次请求带联网工具');
+  assert.equal(chatBodies[1].tools, undefined, '第二次降级去掉联网工具');
+  assert.equal(chatBodies[1].temperature, 0.3, '降级仍保留用户自定义 extraBody');
+});

@@ -19,6 +19,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   // 抓取时由 capturePage 直接读 configCache.includeImages（缺键回落 false）。
   renderAccountState();
   await initPrivacyNotice();
+  await refreshPanelLlmUi();
 });
 
 // 监听账户/服务器配置变更（设置页登录/退出/换服务器），使内存缓存失效并立即重渲染账户态。
@@ -34,6 +35,9 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
     } catch (error) {
       console.error('Refresh config on change error:', error);
     }
+  }
+  if (changes.llm) {
+    await refreshPanelLlmUi();
   }
 });
 
@@ -89,6 +93,13 @@ copyLink.addEventListener('click', async () => {
 });
 
 summaryBtn.addEventListener('click', generateSummary);
+if (panelLlmSelect) {
+  panelLlmSelect.addEventListener('change', async () => {
+    if (!panelLlmSelect.value) return;
+    await LLMClient.setActiveProfile(panelLlmSelect.value);
+    await refreshPanelLlmUi();
+  });
+}
 // 取消按钮：中止**当前展示 tab** 正在进行的那次摘要（句柄按 tab 归属，不会误中止别人的）
 summaryCancelBtn.addEventListener('click', () => {
   const ctrl = tabAbort('summary');
@@ -99,6 +110,12 @@ summaryCancelBtn.addEventListener('click', () => {
 
 // 事件：发送 / 取消 / 新对话 / Enter 发送（Shift+Enter 换行；IME 组词态的 Enter 不发送——中文输入法回车是选字）
 qaSendBtn.addEventListener('click', askQa);
+if (qaWebSearchBtn) {
+  qaWebSearchBtn.addEventListener('click', () => {
+    panelUiOf(panelTabId).qaWebSearch = !effectiveQaWebSearch(panelTabId);
+    syncQaWebSearchBtn(panelTabId);
+  });
+}
 qaCancelBtn.addEventListener('click', () => { const ctrl = tabAbort('qa'); if (ctrl) ctrl.abort(); });
 qaNewBtn.addEventListener('click', startNewConversation);
 qaInput.addEventListener('keydown', (ev) => {

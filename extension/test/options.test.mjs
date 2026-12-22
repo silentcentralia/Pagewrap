@@ -314,3 +314,107 @@ test("O11 SYNC options.html CSS：控件统一选择器 + 提示词框锁宽 + �
   assert.ok(html.includes("input[type=text], input[type=password], input:not([type]), select, textarea"),
     "input 与 select 共用同一条规格规则（内边距/边框/圆角一致，高度才对得上）");
 });
+
+test("O13 多平台 LLM 管理：添加 DeepSeek 与通义千问预设、独立保存 Key/联网开关、拉取 /models 与同步 models.dev", async () => {
+  const fetched = [];
+  const env = makeEnv({
+    storage: {},
+    htmlText: readExtFile("options.html"),
+  });
+  env.window.fetch = async (url) => {
+    fetched.push(String(url));
+    if (String(url).endsWith("/models")) {
+      return { ok: true, status: 200, json: async () => ({ data: [{ id: "deepseek-chat" }, { id: "deepseek-flash" }] }) };
+    }
+    if (String(url).includes("models.dev")) {
+      return { ok: true, status: 200, json: async () => ({ id: "deepseek", api: "https://api.deepseek.com", models: { "deepseek-reasoner": { id: "deepseek-reasoner" } } }) };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+  const win = await bootLlm(env);
+
+  // 添加 DeepSeek 预设 → 自动填好地址和默认模型
+  win.document.getElementById("llmPresetSelect").value = "deepseek";
+  win.document.getElementById("llmAddProfileBtn").click();
+  assert.equal(win.document.getElementById("llmApiBase").value, "https://api.deepseek.com");
+  assert.equal(win.document.getElementById("llmModel").value, "deepseek-chat");
+  win.document.getElementById("llmApiKey").value = "sk-deepseek";
+  win.document.getElementById("llmWebSearch").checked = true;
+  win.document.getElementById("llmWebSearch").dispatchEvent(new win.Event("change", { bubbles: true }));
+  win.document.getElementById("llmExtraBody").value = '{"temperature":0.5}';
+  win.document.getElementById("llmExtraBody").dispatchEvent(new win.Event("input", { bubbles: true }));
+
+  // 拉取平台 /models
+  win.document.getElementById("llmFetchModelsBtn").click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(fetched.some((u) => u === "https://api.deepseek.com/models"), "调用 DeepSeek /models 接口");
+  const opts = [...win.document.getElementById("llmModelSelect").options].map((o) => o.value);
+  assert.ok(opts.includes("deepseek-flash"), "拉取的模型写入下拉选项");
+
+  // 从下拉选择 deepseek-flash
+  win.document.getElementById("llmModelSelect").value = "deepseek-flash";
+  win.document.getElementById("llmModelSelect").dispatchEvent(new win.Event("change", { bubbles: true }));
+  assert.equal(win.document.getElementById("llmModel").value, "deepseek-flash");
+
+  // 同步 models.dev 参考目录
+  win.document.getElementById("llmSyncModelsDevBtn").click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(fetched.some((u) => u.includes("models.dev/providers/deepseek.json")), "按需拉取 models.dev 分片");
+  const optsAfterDev = [...win.document.getElementById("llmModelSelect").options].map((o) => o.value);
+  assert.ok(optsAfterDev.includes("deepseek-reasoner"), "models.dev 参考模型并入下拉列表");
+
+  // 再添加通义千问预设，各自 Key 互不覆盖
+  win.document.getElementById("llmPresetSelect").value = "qwen";
+  win.document.getElementById("llmAddProfileBtn").click();
+  assert.equal(win.document.getElementById("llmApiBase").value, "https://dashscope.aliyuncs.com/compatible-mode/v1");
+  win.document.getElementById("llmApiKey").value = "sk-qwen";
+  win.document.getElementById("llmApiKey").dispatchEvent(new win.Event("input", { bubbles: true }));
+
+  await new Promise((r) => setTimeout(r, 1100)); // 等 debounce 落库
+  const saved = env.storageMap.get("llm");
+  assert.equal(saved.profiles.length, 3, "原默认 + DeepSeek + 通义千问 共 3 个配置");
+  const ds = saved.profiles.find((p) => p.presetId === "deepseek");
+  const qw = saved.profiles.find((p) => p.presetId === "qwen");
+  assert.equal(ds.apiKey, "sk-deepseek");
+  assert.equal(ds.model, "deepseek-flash");
+  assert.equal(ds.webSearch, true);
+  assert.equal(qw.apiKey, "sk-qwen");
+  assert.equal(saved.activeProfileId, qw.id, "当前激活为通义千问");
+
+  // 点 DeepSeek chip 一键切回
+  win.document.querySelector(`[data-profile-id="${ds.id}"]`).click();
+  assert.equal(win.document.getElementById("llmApiKey").value, "sk-deepseek");
+  assert.equal(win.document.getElementById("llmWebSearch").checked, true);
+});
+
+test("O14 设置页左侧四个分页栏目：分组归属、点击切换与「关于本插件」信息（GitHub 与版本）", async () => {
+  const env = makeEnv({ storage: {}, htmlText: readExtFile("options.html") });
+  env.window.chrome.runtime.getManifest = () => ({ version: "1.2.3" });
+  const win = await bootOptions(env);
+  const doc = win.document;
+
+  const tabs = [...doc.querySelectorAll(".options-nav [data-tab]")];
+  assert.deepEqual(tabs.map((b) => b.dataset.tab), ["server", "llm", "capture", "about"], "四个左侧分页栏目按顺序存在");
+  assert.equal(doc.querySelector('[data-panel="server"]').hidden, false, "默认显示服务器与账户分页");
+  assert.equal(doc.querySelector('[data-panel="llm"]').hidden, true, "其余分页默认隐藏");
+
+  // 确认各核心区块落入正确分页
+  assert.ok(doc.querySelector('[data-panel="server"]').contains(doc.getElementById("serverUrl")));
+  assert.ok(doc.querySelector('[data-panel="server"]').contains(doc.getElementById("loginForm")));
+  assert.ok(doc.querySelector('[data-panel="llm"]').contains(doc.getElementById("llmProfileEditor")));
+  assert.ok(doc.querySelector('[data-panel="capture"]').contains(doc.getElementById("extractionMethod")));
+  assert.ok(doc.querySelector('[data-panel="capture"]').contains(doc.getElementById("fieldsEditor")));
+  assert.ok(doc.querySelector('[data-panel="about"]').contains(doc.getElementById("privacyPolicyLink")));
+  assert.ok(doc.querySelector('[data-panel="about"]').contains(doc.getElementById("aboutGithubLink")));
+
+  // 点击切换到「AI 提供商」与「隐私与关于」
+  doc.querySelector('[data-tab="llm"]').click();
+  assert.equal(doc.querySelector('[data-panel="llm"]').hidden, false);
+  assert.equal(doc.querySelector('[data-panel="server"]').hidden, true);
+  assert.equal(doc.querySelector('[data-tab="llm"]').getAttribute("aria-selected"), "true");
+
+  doc.querySelector('[data-tab="about"]').click();
+  assert.equal(doc.querySelector('[data-panel="about"]').hidden, false);
+  assert.equal(doc.getElementById("aboutVersion").textContent, "v1.2.3", "版本号从 manifest 读取");
+  assert.equal(doc.getElementById("aboutGithubLink").href, "https://github.com/silentcentralia/Pagewrap", "GitHub 链接正确写入");
+});

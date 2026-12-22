@@ -775,6 +775,32 @@
       transition: all 0.15s ease;
     }
     .qa-ghost-btn:hover { background: var(--surface-2); color: var(--text-1); }
+    .qa-ghost-btn.on {
+      background: var(--brand-1);
+      color: var(--brand-ink-soft);
+      border-color: transparent;
+      font-weight: 600;
+    }
+    .qa-ghost-btn.on:hover { background: var(--brand-2); color: var(--brand-ink-soft); }
+    .llm-quick-bar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-bottom: 8px;
+    }
+    .llm-quick-bar select {
+      flex: 1;
+      min-width: 0;
+      padding: 5px 8px;
+      font-size: 12px;
+      font-family: inherit;
+      color: var(--text-1);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      outline: none;
+    }
+    .llm-quick-bar select:focus { border-color: var(--brand-7); }
     .qa-send-btn {
       padding: 4px 14px;
       font-size: 12px;
@@ -891,12 +917,16 @@
       </div>
       <!-- 不可折叠区：字段快捷选择 + 生成摘要（先选字段、再点生成） + 进度/状态 -->
       <div class="acc-static">
+        <!-- 多平台配置快捷切换：仅在设置页配置了 ≥2 个 LLM 平台时显示，单配置时隐藏占零高度 -->
+        <div id="llmProfileBar" class="llm-quick-bar" style="display:none;">
+          <select id="panelLlmSelect" title="切换当前使用的 LLM 平台/模型" aria-label="切换 LLM 平台"></select>
+        </div>
         <!-- F39 字段快捷选择：置于生成按钮之前（先选字段、再点生成，符合点击与认知顺序）；
              设置页字段的勾选按钮，默认 = 设置页 enabled，仅当前页生效（侧栏按 tabId 缓存） -->
         <div id="fieldQuick" style="display:none;margin-bottom:12px;">
           <div id="fieldChips"></div>
         </div>
-        <button class="option-btn" id="summaryBtn" disabled>
+        <button class="option-btn" id="summaryBtn">
           <span>生成摘要</span>
           <span class="desc">AI 总结当前页（需配置 LLM）</span>
         </button>
@@ -938,8 +968,9 @@
         <div class="qa-compose-foot">
           <span class="qa-hint" id="qaHint">勾选的问答将随分享上传</span>
           <span class="qa-compose-actions">
+            <button id="qaWebSearchBtn" type="button" class="qa-ghost-btn" aria-pressed="false" title="开启或关闭本次问答的联网搜索（仅对支持联网搜索的平台生效）">联网</button>
             <button id="qaNewBtn" type="button" class="qa-ghost-btn" title="开启一个新对话（旧对话保留在页面上，可点回继续追问）">新对话</button>
-            <button id="qaSendBtn" type="button" class="qa-send-btn" disabled>提问</button>
+            <button id="qaSendBtn" type="button" class="qa-send-btn">提问</button>
           </span>
         </div>
       </div>
@@ -963,6 +994,7 @@
     </div>
   </div>
 
+  <script src="llm-providers.js"></script>
   <script src="llm-config.js"></script>
   <script src="llm-prompt.js"></script>
   <script src="llm-http.js"></script>
