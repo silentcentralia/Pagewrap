@@ -115,6 +115,24 @@ test("P1b: sanitizeCapturedHtml iframe 策略——https iframe（含协议相�
   assert.ok(!/<iframe(?![^>]*\bsrc\s*=)/.test(html), "剥所有无 src 的 iframe");
 });
 
+test("P1c: sanitizeCapturedHtml <style> 安全回填（不泄露临时属性、防异命名空间/闭合标签逃逸）且异常 fail-closed", () => {
+  const win = makeWindow(`<!DOCTYPE html><html><head><title>x</title></head><body></body></html>`);
+  const raw = `<html><head><style>.ok{color:green}</style></head><body><svg><style>&lt;/style&gt;&lt;img src=x onerror=alert(1)&gt;</style></svg><p>hi</p></body></html>`;
+  const html = win.sanitizeCapturedHtml(raw);
+  assert.ok(html.includes(".ok{color:green}"), "正常 HTML <style> 样式保留");
+  assert.ok(!/data-ws-s/.test(html), "回填后不残留临时标记属性");
+  assert.ok(!/<img[^>]*onerror/i.test(html), "svg 内恶意样式不得逃逸成可执行标签");
+
+  // fail-closed：DOMPurify 抛异常时不得放行原始未消毒 HTML
+  const orig = win.DOMPurify.sanitize;
+  win.DOMPurify.sanitize = () => { throw new Error("boom"); };
+  try {
+    assert.throws(() => win.sanitizeCapturedHtml("<script>alert(1)</script><p>x</p>"), /消毒失败/);
+  } finally {
+    win.DOMPurify.sanitize = orig;
+  }
+});
+
 test("H3: handleCapture('main', …) 默认 Readability 路径产出净化后文章 + 正文 text", async () => {
   const win = makeWindow(ARTICLE);
   const d = await win.handleCapture("main", false, "readability");

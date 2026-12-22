@@ -76,12 +76,14 @@ export async function handleUploadAsset(request, env) {
 /**
  * Serve stored image assets from R2
  */
+const VALID_ASSET_FILE_RE = /^[A-Za-z0-9_-]{1,64}\.(?:png|jpg|jpeg|gif|webp|svg)$/;
+
 export async function handleAssetView(pathname, env, request) {
   try {
     // Extract the asset identifier: /assets/abc123.jpg -> images/abc123.jpg
     const assetFile = pathname.slice("/assets/".length);
 
-    if (!assetFile || assetFile.includes("..")) {
+    if (!assetFile || !VALID_ASSET_FILE_RE.test(assetFile)) {
       return new Response("Bad Request", { status: 400 });
     }
 
@@ -96,6 +98,9 @@ export async function handleAssetView(pathname, env, request) {
       headers: {
         "Content-Type": object.httpMetadata?.contentType || "image/jpeg",
         "Cache-Control": "public, max-age=31536000, immutable",
+        "X-Content-Type-Options": "nosniff",
+        // 沙箱隔离：<img> 嵌入展示完全不受影响；直接打开 SVG 链接时彻底禁止脚本执行且剥离同源权限
+        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
         ...corsHeaders()
       }
     });

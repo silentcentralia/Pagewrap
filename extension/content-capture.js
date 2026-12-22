@@ -151,6 +151,8 @@ function sanitizeCapturedHtml(html) {
     // 剥：无 src / about:blank / http: / data: / javascript:。srcdoc 一律剥（可内联脚本的 XSS 载体）。
     let doc = null;
     const styleCache = [];
+    // 每次消毒使用不可预测的随机占位属性名，防止恶意页面预埋固定属性错位回填
+    const markerAttr = 'data-ws-s-' + Math.random().toString(36).slice(2, 10);
     if (typeof DOMParser !== 'undefined') {
       doc = new DOMParser().parseFromString(html, 'text/html');
       const iframes = doc.querySelectorAll('iframe');
@@ -161,17 +163,16 @@ function sanitizeCapturedHtml(html) {
         try { keep = !!src && new URL(src, 'https://x/').protocol === 'https:'; } catch {}
         if (!keep) f.parentNode && f.parentNode.removeChild(f);
       }
-      // 保护 <style> 的 CSS 文本：DOMPurify 在整文档大而复杂的内联 <style>（完整页抓取把整个 Tailwind 工具类
-      // stylesheet 内联成巨大 <style>，内联字体后更大）上会解析失败并把整段 CSS 丢弃（实测 116KB Base.css →
-      // style 归零或只剩注释）——导致 nav/flex/logo 尺寸等所有工具类布局系统性崩溃。CSS 文本不是 HTML 型
-      // XSS 面（现代浏览器里 CSS url() 不执行脚本，on*/script/javascript: URL 都在 HTML 属性层被清），
-      // 故先暂存每个 <style> 的原文、用带标记的空 <style> 占位，让 DOMPurify 只清 HTML 元素层，消毒后填回。
-      styleCache.push(...Array.from(doc.querySelectorAll('style')).map((s, i) => {
-        const t = s.textContent;
-        s.setAttribute('data-ws-s', String(i));
+      // 保护 HTML 命名空间 <style> 的 CSS 文本（避免 DOMPurify 在超大 Tailwind 样式表上整段截断）：
+      // 跳过 <svg>/<math> 异命名空间里的 <style>（其内部实体解码可能携带 </style>），
+      // 且回填前中和 </style 闭合序列，杜绝重新序列化时的标签逃逸（mXSS）。
+      for (const s of Array.from(doc.querySelectorAll('style'))) {
+        if (typeof s.closest === 'function' && s.closest('svg, math')) continue;
+        const idx = styleCache.length;
+        styleCache.push((s.textContent || '').replace(/<\/style/gi, '<\\/style'));
+        s.setAttribute(markerAttr, String(idx));
         s.textContent = '';
-        return t;
-      }));
+      }
       html = doc.documentElement.outerHTML;
     }
     let cleaned = DOMPurify.sanitize(html, {
@@ -180,12 +181,14 @@ function sanitizeCapturedHtml(html) {
       ADD_TAGS: ['iframe'],
       ADD_ATTR: ['allow', 'allowfullscreen', 'loading', 'referrerpolicy', 'width', 'height', 'title', 'scrolling', 'frameborder']
     });
-    // 把占位的空 <style> 填回 CSS 原文（保持 DOMPurify 对 HTML 层的清洗结果不变）
+    // 把占位的空 <style> 填回安全的 CSS 原文并清除临时占位属性
     if (styleCache.length && typeof DOMParser !== 'undefined') {
       try {
         const cdoc = new DOMParser().parseFromString(cleaned, 'text/html');
-        for (const s of cdoc.querySelectorAll('style[data-ws-s]')) {
-          const i = Number(s.getAttribute('data-ws-s'));
+        for (const s of cdoc.querySelectorAll(`style[${markerAttr}]`)) {
+          if (typeof s.closest === 'function' && s.closest('svg, math')) continue;
+          const i = Number(s.getAttribute(markerAttr));
+          s.removeAttribute(markerAttr);
           if (styleCache[i] != null) s.textContent = styleCache[i];
         }
         cleaned = cdoc.documentElement.outerHTML;
@@ -193,8 +196,9 @@ function sanitizeCapturedHtml(html) {
     }
     return cleaned;
   } catch (e) {
-    console.warn('[web-share] DOMPurify sanitize failed, returning raw html:', e);
-    return html;
+    // fail-closed：安全消毒异常时不得放行未消毒原始 HTML
+    console.warn('[web-share] DOMPurify sanitize failed:', e);
+    throw new Error('页面安全消毒失败，已中止抓取');
   }
 }
 

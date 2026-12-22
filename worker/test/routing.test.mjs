@@ -120,12 +120,14 @@ test("内容域: robots.txt 全站禁爬（但放行 /privacy）", async () => {
   assert.match(txt, /Disallow: \/\s*$/);
 });
 
-test("内容域: /assets/* 直接服务（不经 302）", async () => {
+test("内容域: /assets/* 直接服务（不经 302），带沙箱 CSP 且校验文件名格式", async () => {
   const env = makeEnv({
     SHARE_BUCKET: {
       get: async (key) => (key === "images/x.png"
         ? { body: new ReadableStream({ start(c) { c.close(); } }), httpMetadata: { contentType: "image/png" } }
-        : null),
+        : key === "images/a1b2c3d4e5f6.svg"
+          ? { body: new ReadableStream({ start(c) { c.close(); } }), httpMetadata: { contentType: "image/svg+xml" } }
+          : null),
       put: async () => ({})
     }
   });
@@ -133,6 +135,17 @@ test("内容域: /assets/* 直接服务（不经 302）", async () => {
   assert.equal(res.status, 200);
   assert.equal(res.headers.get("content-type"), "image/png");
   assert.equal(res.headers.get("x-content-type-options"), "nosniff");
+  assert.match(res.headers.get("content-security-policy") || "", /sandbox/);
+
+  const svg = await get(`https://${CONTENT}/assets/a1b2c3d4e5f6.svg`, env);
+  assert.equal(svg.status, 200);
+  assert.match(svg.headers.get("content-security-policy") || "", /default-src 'none'/);
+  assert.match(svg.headers.get("content-security-policy") || "", /sandbox/);
+
+  const badExt = await get(`https://${CONTENT}/assets/evil.html`, env);
+  assert.equal(badExt.status, 400, "非法扩展名返回 400");
+  const badPath = await get(`https://${CONTENT}/assets/sub/x.png`, env);
+  assert.equal(badPath.status, 400, "含子路径斜杠返回 400");
 });
 
 // ---- 账户域路由（隔离生效）----

@@ -3,7 +3,7 @@
 // （JSON /api/share、非 wrapped 上传、首页粘贴分享等均过此函数；wrapped 扩展产物由客户端 DOMPurify 主防）
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { neutralizeExecutableSurface, stripExecutableScripts } from "../src/util.js";
+import { neutralizeExecutableSurface, stripExecutableScripts, htmlError } from "../src/util.js";
 
 test("neutralizeExecutableSurface: 保留原文视觉内容", () => {
   const html = "<p>你好 <strong>world</strong> <img src=\"https://x/a.png\" alt=\"图\"></p>";
@@ -81,4 +81,37 @@ test("neutralizeExecutableSurface: fragment 链接 href=\"#ws-anc-1\" 原样存�
   const out = neutralizeExecutableSurface(`<a href="#ws-anc-1">章节一</a><h2 id="ws-anc-1">章节一</h2>`);
   assert.ok(out.includes(`href="#ws-anc-1"`), "fragment href 不被改写/剥除");
   assert.ok(out.includes(`id="ws-anc-1"`), "heading 的 id 属性保留");
+});
+
+test("stripExecutableScripts: 拦截 data-type 伪装与含空白闭合标签的 <script>", () => {
+  const out = stripExecutableScripts(
+    `<script data-type="application/json">evil1()</script>` +
+    `<script>evil2()</script   >` +
+    `<script type="application/ld+json">{"ok":true}</script>`
+  );
+  assert.ok(!out.includes("evil1"), "data-type 不得被误判为数据脚本 type");
+  assert.ok(!out.includes("evil2"), "含空白的 </script > 同样剥除");
+  assert.ok(out.includes('{"ok":true}'), "合法 JSON-LD 保留");
+});
+
+test("neutralizeExecutableSurface: 修复绕过（斜杠/无空格事件属性、空白与实体编码协议、SVG data URL、formaction），且不误伤 URL 参数", () => {
+  const out = neutralizeExecutableSurface(
+    `<img/onerror="a()"><img src="x"onerror="b()">` +
+    `<a href="  javascript:c()">1</a>` +
+    `<a href="&#x6a;avascript:d()">2</a>` +
+    `<img src="data:image/svg+xml;base64,PHN2Zz4=">` +
+    `<button formaction="javascript:e()">go</button>` +
+    `<a href="https://example.com/path/online=1?on=2">正常链接</a>`
+  );
+  assert.ok(!/onerror/i.test(out), "斜杠与紧贴引号的 onerror 均被剥除");
+  assert.ok(!/javascript:/i.test(out) && !/&#x6a;/i.test(out), "空白与实体编码 javascript: 均被中性化");
+  assert.ok(!/image\/svg\+xml/i.test(out), "data:image/svg+xml 被中性化");
+  assert.ok(!/formaction="javascript/i.test(out), "formaction 执行型 URL 被中性化");
+  assert.ok(out.includes('href="https://example.com/path/online=1?on=2"'), "正常 URL 中的 /online=1 查询串不得被误伤");
+});
+
+test("htmlError: 错误信息经 HTML 转义防注入", () => {
+  const page = htmlError(`<img src=x onerror="alert(1)">`);
+  assert.ok(!page.includes('<img src=x'), "原始标签不得直出");
+  assert.ok(page.includes('&lt;img src=x onerror=&quot;alert(1)&quot;&gt;'), "包含转义后实体");
 });

@@ -74,13 +74,15 @@ const ANCHOR_SCRIPT = `<script>
  * 这是"抓取完整网页后点分享链接被带回源站首页"的根因。抓取时 DOM 已渲染，正文在 HTML 里，
  * 移除脚本不影响可见内容，同时去掉失效的 hydration/埋点噪音。JSON-LD/JSON 等数据脚本（type 非 JS）保留。
  */
-const EXECUTABLE_SCRIPT_RE = /<script\b([^>]*)>[\s\S]*?<\/script>/gi;
+const EXECUTABLE_SCRIPT_RE = /<script\b([^>]*)>[\s\S]*?<\/script\s*>/gi;
 const SELF_CLOSED_SCRIPT_RE = /<script\b[^>]*\/>/gi;
-const META_REFRESH_RE = /<meta\b[^>]*http-equiv=["']?refresh["']?[^>]*>/gi;
+const META_REFRESH_RE = /<meta\b[^>]*http-equiv\s*=\s*["']?refresh["']?[^>]*>/gi;
+// 限定属性边界（避免 data-type="application/json" 误匹配为 type）
+const SCRIPT_TYPE_ATTR_RE = /(?:^|[\s/])type\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i;
 export function stripExecutableScripts(html) {
   const noScripts = html.replace(EXECUTABLE_SCRIPT_RE, (match, attrs) => {
-    const t = /type=["']([^"']+)["']/i.exec(attrs || "");
-    const type = (t && t[1] || "").toLowerCase();
+    const t = SCRIPT_TYPE_ATTR_RE.exec(attrs || "");
+    const type = ((t && (t[1] ?? t[2] ?? t[3])) || "").trim().toLowerCase();
     // 无 type 或 JS 类型 → 可执行，移除；JSON/JSON-LD 等数据脚本 → 保留
     if (type && !/javascript|ecmascript|module/.test(type)) return match;
     return "";
@@ -93,31 +95,67 @@ export function stripExecutableScripts(html) {
  *
  * 安全模型：客户端扩展抓取/消毒后的 HTML（DOMPurify）是首要防线；但 JSON /api/share、非 wrapped
  * 上传、以及首页「粘贴 HTML 生成分享链接」等路径接受的是**原始未消毒 HTML**（攻击者可直接 POST），
- * 靠本函数在分享 rendering 前统一剥离（多写入者 → 单阅读器收口）。只动代码执行面、尽量保留视觉/布局。
+ * 靠本函数在分享 rendering 前统一剥离（多写入者 → 单阅读器收口）。只动代码执行面、不触碰样式/正文。
  *
- * 在 stripExecutableScripts（<script>/<meta refresh>）之上扩展处理
- * 正则只能静态收口、挡不住"纯 HTML 型"的脚本被其它浏览器特性执行，故 client DOMPurify 仍是主防线：
- *  - 任意标签上的 on* 事件处理器属性（onload/onerror/onclick/onmouseover/…）；
- *  - href/src/xlink:href/action 里的执行型 URL（javascript:/vbscript:/非图片 data:）；保留 data:image/*（内嵌 base64 图）；
- *  - <iframe> 的 srcdoc（可内联脚本的 XSS 载体）；<object>/<embed>；<base href/target>（页面导航基址/新窗跳转）。
+ * 在 stripExecutableScripts（<script>/<meta refresh>）之上按开标签解析属性：
+ *  - 任意标签上的 on* 事件处理器属性（含 `/` 或紧贴引号分隔的写法）与 `srcdoc`；
+ *  - href/src/xlink:href/action/formaction 里的执行型 URL（先解码实体并剥除空白/控制字符再判定，
+ *    拦截 javascript:/vbscript:/非安全图片 data:，含 data:image/svg+xml；保留 data:image/png|jpeg|gif|webp 等）；
+ *  - <object>/<embed>/<base> 整标签剥除。
  */
-const SRC_ATTR_RE = /(\s(?:href|src|xlink:href|action)\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
-const UNSAFE_SCHEME_RE = /^(?:javascript|vbscript)\s*:/i;
-const UNSAFE_DATA_RE = /^data:\s*(?!image\/)/i;
-// on* 事件处理器 与 iframe srcdoc 的属性、object/embed/base 整标签——三者都是「整段剥除」且无需回调处理的一类。
-// on* 值与 srcdoc 值形态一致（引号/无引号），on 名的字符类和 srcdoc 的属性名形态也一致，并成一个 alternation；
-// 避免对 50MB 级整页在 render 热路径上做多趟整串 replace（每次 replace 都会新分配一份完整字符串）。
-const STRIP_RE = /(?:\s+(?:on[a-z][a-z0-9_-]*|srcdoc)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>\`]+)|<\/?(?:object|embed|base)\b[^>]*>)/gi;
+const STRIP_DANGEROUS_TAGS_RE = /<\/?(?:object|embed|base)\b[^>]*>/gi;
+const OPEN_TAG_RE = /<([a-zA-Z][a-zA-Z0-9:-]*)((?:[\s/](?:"[^"]*"|'[^']*'|[^>"'])*)?)(\/?)>/g;
+const TAG_ATTR_RE = /([\s/]*)([a-zA-Z_:][a-zA-Z0-9_.:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+const URL_ATTR_NAME_RE = /^(?:href|src|xlink:href|action|formaction)$/i;
+const EVENT_OR_SRCDOC_RE = /^(?:on[a-z][a-z0-9_-]*|srcdoc)$/i;
+const UNSAFE_SCHEME_RE = /^(?:javascript|vbscript):/i;
+const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp|bmp|x-icon|vnd\.microsoft\.icon|avif)(?:[;,]|$)/i;
+
+function decodeUrlForSchemeCheck(val) {
+  return String(val || "")
+    .replace(/&#x([0-9a-f]+);?/gi, (_, hex) => {
+      const cp = parseInt(hex, 16);
+      return Number.isFinite(cp) && cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
+    })
+    .replace(/&#(\d+);?/g, (_, dec) => {
+      const cp = parseInt(dec, 10);
+      return Number.isFinite(cp) && cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
+    })
+    .replace(/&colon;/gi, ":")
+    .replace(/&tab;|&newline;/gi, "")
+    .replace(/[\x00-\x20]+/g, "");
+}
+
+function isUnsafeAttrUrl(val) {
+  const norm = decodeUrlForSchemeCheck(val);
+  if (UNSAFE_SCHEME_RE.test(norm)) return true;
+  if (/^data:/i.test(norm) && !SAFE_DATA_IMAGE_RE.test(norm)) return true;
+  return false;
+}
 
 export function neutralizeExecutableSurface(html) {
   let out = stripExecutableScripts(html);
-  // 1) on* 事件处理器、iframe srcdoc（可内联脚本的 XSS 载体）、object/embed/base（执行载体 / 导航基址）——整段剥除
-  out = out.replace(STRIP_RE, "");
-  // 2) href/src/xlink:href/action 里的执行型 URL → 值清空为 ""（javascript:/vbscript:/非图片 data:）
-  out = out.replace(SRC_ATTR_RE, (whole, pre, dq, sq, uq) => {
-    const val = dq !== undefined ? dq : (sq !== undefined ? sq : uq);
-    if (UNSAFE_SCHEME_RE.test(val) || UNSAFE_DATA_RE.test(val)) return `${pre}""`;
-    return whole;
+  // 1) 剥除 object / embed / base 标签
+  out = out.replace(STRIP_DANGEROUS_TAGS_RE, "");
+  // 2) 仅在 HTML 开标签内清洗 on*/srcdoc 与危险 URL 属性（不触碰 CSS 文本、正文或 URL 查询参数）
+  out = out.replace(OPEN_TAG_RE, (whole, tagName, attrPart, selfClose) => {
+    if (!attrPart) return whole;
+    let changed = false;
+    const cleaned = attrPart.replace(TAG_ATTR_RE, (attrMatch, sep, name, dq, sq, uq) => {
+      if (EVENT_OR_SRCDOC_RE.test(name)) {
+        changed = true;
+        return "";
+      }
+      if (URL_ATTR_NAME_RE.test(name)) {
+        const val = dq !== undefined ? dq : (sq !== undefined ? sq : uq);
+        if (val !== undefined && isUnsafeAttrUrl(val)) {
+          changed = true;
+          return `${sep}${name}=""`;
+        }
+      }
+      return attrMatch;
+    });
+    return changed ? `<${tagName}${cleaned}${selfClose}>` : whole;
   });
   return out;
 }
@@ -356,7 +394,7 @@ export function htmlError(message) {
 <body>
   <div class="container">
     <h1>错误</h1>
-    <p>${message}</p>
+    <p>${escapeHtml(message)}</p>
     <a href="/">返回首页</a>
   </div>
 </body>
