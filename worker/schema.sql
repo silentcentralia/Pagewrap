@@ -31,15 +31,6 @@ CREATE TABLE IF NOT EXISTS shares (
 CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_shares_user_id ON shares(user_id);
 
-CREATE TABLE IF NOT EXISTS user_settings (
-  user_id INTEGER PRIMARY KEY REFERENCES users(id),
-  llm_api_base TEXT,
-  llm_api_key TEXT,
-  llm_model TEXT,
-  fields TEXT,          -- JSON 对象，如 {"summary":{"label":"页面总结","prompt":"...","enabled":true}, ...}
-  updated_at TEXT
-);
-
 -- 登录防爆破：按维度（user:<username> / ip:<ip>）记录失败计数与窗口过期时间
 CREATE TABLE IF NOT EXISTS login_attempts (
   key TEXT PRIMARY KEY,

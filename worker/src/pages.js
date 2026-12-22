@@ -1,4 +1,6 @@
 // worker/src/pages.js
+import { escapeHtml } from "./util.js";
+
 const PAGE_STYLE = `
   body { font-family: -apple-system, "PingFang SC", sans-serif; max-width: 420px; margin: 60px auto; padding: 0 16px; color: #1f2329; }
   a { color: #97b981; }
@@ -16,11 +18,19 @@ const PAGE_STYLE = `
   .footer-link a { color: #8a9199; }
 `;
 
-function pageShell(title, bodyHtml, script) {
+function generateNonce() {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+
+function pageShell(title, bodyHtml, script, nonce) {
   return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${title} - 网页分享</title><style>${PAGE_STYLE}</style></head>
-<body>${bodyHtml}<div class="msg" id="msg"></div><p class="footer-link"><a href="/privacy">隐私政策</a></p><script>${script}<\/script></body></html>`;
+<title>${escapeHtml(title)} - 网页分享</title><style>${PAGE_STYLE}</style></head>
+<body>${bodyHtml}<div class="msg" id="msg"></div><p class="footer-link"><a href="/privacy">隐私政策</a></p><script nonce="${nonce}">${script}<\/script></body></html>`;
 }
 
 const MSG_HELPER = `
@@ -31,13 +41,61 @@ function showMsg(text, ok) {
 }
 `;
 
-const REGISTER_PAGE = pageShell("注册", `
+// 安全 DOM 构建辅助：所有服务端返回的数据（标题/用户名/短 ID/链接等）一律通过 textContent
+// 与 addEventListener 挂载，禁止拼入 innerHTML 或内联 onclick，彻底阻断账户域存储型 XSS。
+const DOM_HELPERS = `
+function mkCell(content) {
+  const td = document.createElement('td');
+  td.style.cssText = 'padding:6px;border-bottom:1px solid #eee';
+  if (typeof content === 'string' || typeof content === 'number') {
+    td.textContent = String(content);
+  } else if (Array.isArray(content)) {
+    for (const item of content) td.append(item);
+  } else if (content) {
+    td.append(content);
+  }
+  return td;
+}
+function mkRow(cells) {
+  const tr = document.createElement('tr');
+  for (const c of cells) tr.appendChild(mkCell(c));
+  return tr;
+}
+function mkHeaderRow(labels) {
+  return mkRow(labels.map(text => {
+    const b = document.createElement('b');
+    b.textContent = text;
+    return b;
+  }));
+}
+function mkBtn(label, onClick) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'small';
+  btn.textContent = label;
+  btn.addEventListener('click', onClick);
+  return btn;
+}
+function mkShareLink(shortId, title) {
+  const a = document.createElement('a');
+  a.href = '/' + encodeURIComponent(shortId);
+  a.target = '_blank';
+  a.rel = 'noopener noreferrer';
+  a.textContent = title || shortId;
+  return a;
+}
+`;
+
+const REGISTER_SPEC = {
+  title: "注册",
+  body: `
 <h2>注册账号</h2>
 <input id="username" placeholder="用户名（3-32 位字母/数字/_/-）" autocomplete="username">
 <input id="password" type="password" placeholder="密码（至少 6 位）" autocomplete="new-password">
 <button id="btn">注册</button>
 <p style="color:#666;font-size:13px">注册后需管理员审批才能使用。已有账号？<a href="/login">去登录</a></p>
-`, MSG_HELPER + `
+`,
+  script: MSG_HELPER + `
 document.getElementById('btn').onclick = async () => {
   const username = document.getElementById('username').value.trim();
   const password = document.getElementById('password').value;
@@ -48,15 +106,19 @@ document.getElementById('btn').onclick = async () => {
   const data = await res.json().catch(() => ({}));
   showMsg(data.message || data.error || ('HTTP ' + res.status), res.ok);
 };
-`);
+`
+};
 
-const LOGIN_PAGE = pageShell("登录", `
+const LOGIN_SPEC = {
+  title: "登录",
+  body: `
 <h2>登录</h2>
 <input id="username" placeholder="用户名" autocomplete="username">
 <input id="password" type="password" placeholder="密码" autocomplete="current-password">
 <button id="btn">登录</button>
 <p style="color:#666;font-size:13px">没有账号？<a href="/register">去注册</a></p>
-`, MSG_HELPER + `
+`,
+  script: MSG_HELPER + `
 document.getElementById('btn').onclick = async () => {
   const username = document.getElementById('username').value.trim();
   const password = document.getElementById('password').value;
@@ -74,15 +136,19 @@ document.getElementById('btn').onclick = async () => {
     location.href = '/app';
   }
 };
-`);
+`
+};
 
-const ADMIN_PAGE = pageShell("管理后台", `
+const ADMIN_SPEC = {
+  title: "管理后台",
+  body: `
 <h2>管理后台 <a href="/login" style="font-size:13px;float:right">重新登录</a></h2>
 <h3>用户</h3>
 <table id="users" style="width:100%;border-collapse:collapse;font-size:14px"></table>
 <h3 style="margin-top:24px">全部分享 <button id="migrate" class="small">迁移存量分享</button></h3>
 <table id="shares" style="width:100%;border-collapse:collapse;font-size:14px"></table>
-`, MSG_HELPER + `
+`,
+  script: MSG_HELPER + DOM_HELPERS + `
 const token = localStorage.getItem('ws_admin_token');
 if (!token) { showMsg('未登录，请先从 /login 登录', false); }
 async function call(path, method = 'GET') {
@@ -91,50 +157,78 @@ async function call(path, method = 'GET') {
   if (!res.ok) { showMsg(data.error || ('HTTP ' + res.status), false); throw new Error(data.error); }
   return data;
 }
-function row(cells) {
-  return '<tr>' + cells.map(c => '<td style="padding:6px;border-bottom:1px solid #eee">' + c + '</td>').join('') + '</tr>';
+async function act(id, action) {
+  await call('/api/admin/users/' + encodeURIComponent(id) + '/' + encodeURIComponent(action), 'POST');
+  loadUsers();
+}
+async function delShare(id) {
+  await call('/api/admin/shares/' + encodeURIComponent(id), 'DELETE');
+  loadShares();
 }
 async function loadUsers() {
   const data = await call('/api/admin/users');
-  document.getElementById('users').innerHTML =
-    row(['<b>用户名</b>', '<b>状态</b>', '<b>分享数</b>', '<b>操作</b>']) +
-    data.users.map(u => row([
+  const table = document.getElementById('users');
+  const frag = document.createDocumentFragment();
+  frag.appendChild(mkHeaderRow(['用户名', '状态', '分享数', '操作']));
+  for (const u of data.users) {
+    const actions = u.username === 'admin'
+      ? '—'
+      : [
+          mkBtn('批准', () => act(u.id, 'approve')),
+          document.createTextNode(' '),
+          mkBtn('禁用', () => act(u.id, 'disable')),
+          document.createTextNode(' '),
+          mkBtn('删除', () => act(u.id, 'delete')),
+        ];
+    frag.appendChild(mkRow([
       u.username + (u.status === 'pending' ? ' (待审批)' : ''),
-      u.status, u.shareCount,
-      u.username === 'admin' ? '—' :
-        '<button class="small" onclick="act(' + u.id + ',\\'approve\\')">批准</button> ' +
-        '<button class="small" onclick="act(' + u.id + ',\\'disable\\')">禁用</button> ' +
-        '<button class="small" onclick="act(' + u.id + ',\\'delete\\')">删除</button>'
-    ])).join('');
+      u.status,
+      u.shareCount,
+      actions
+    ]));
+  }
+  table.replaceChildren(frag);
 }
 async function loadShares() {
   const data = await call('/api/admin/shares');
-  document.getElementById('shares').innerHTML =
-    row(['<b>标题</b>', '<b>归属</b>', '<b>时间</b>', '<b>操作</b>']) +
-    data.shares.map(s => row([
-      '<a href="/' + s.shortId + '" target="_blank">' + (s.title || s.shortId) + '</a>',
-      s.owner || '<i>无主</i>',
+  const table = document.getElementById('shares');
+  const frag = document.createDocumentFragment();
+  frag.appendChild(mkHeaderRow(['标题', '归属', '时间', '操作']));
+  for (const s of data.shares) {
+    let owner = s.owner;
+    if (!owner) {
+      owner = document.createElement('i');
+      owner.textContent = '无主';
+    }
+    frag.appendChild(mkRow([
+      mkShareLink(s.shortId, s.title),
+      owner,
       (s.createdAt || '').slice(0, 10),
-      '<button class="small" onclick="delShare(\\'' + s.shortId + '\\')">删除</button>'
-    ])).join('');
+      mkBtn('删除', () => delShare(s.shortId))
+    ]));
+  }
+  table.replaceChildren(frag);
 }
-window.act = async (id, action) => { await call('/api/admin/users/' + id + '/' + action, 'POST'); loadUsers(); };
-window.delShare = async (id) => { await call('/api/admin/shares/' + id, 'DELETE'); loadShares(); };
 document.getElementById('migrate').onclick = async () => {
   const data = await call('/api/admin/migrate-shares', 'POST');
   showMsg('迁移完成：新增 ' + data.migrated + ' 条无主记录', true);
   loadShares();
 };
 if (token) { loadUsers().catch(() => {}); loadShares().catch(() => {}); }
-`);
-const APP_PAGE = pageShell("我的剪辑", `
+`
+};
+
+const APP_SPEC = {
+  title: "我的剪辑",
+  body: `
 <h2>我的剪辑 <a href="/login" style="font-size:13px;float:right">重新登录</a></h2>
 <p>
   <button id="copyToken" class="small">复制 API Token</button>
   <button id="logout" class="small">退出登录</button>
 </p>
 <table id="shares" style="width:100%;border-collapse:collapse;font-size:14px"></table>
-`, MSG_HELPER + `
+`,
+  script: MSG_HELPER + DOM_HELPERS + `
 // 从 URL fragment 接入 token（扩展「管理我的剪辑」入口），随后清除地址栏
 const hash = location.hash.slice(1);
 if (hash) { localStorage.setItem('ws_user_token', hash); history.replaceState(null, '', '/app'); }
@@ -146,20 +240,26 @@ async function call(path, method = 'GET') {
   if (!res.ok) { showMsg(data.error || ('HTTP ' + res.status), false); throw new Error(data.error); }
   return data;
 }
+async function copyLink(url) { await navigator.clipboard.writeText(url); showMsg('链接已复制', true); }
+async function del(id) { await call('/api/me/shares/' + encodeURIComponent(id), 'DELETE'); load(); }
 async function load() {
   const data = await call('/api/me/shares');
-  document.getElementById('shares').innerHTML =
-    '<tr><td><b>标题</b></td><td><b>时间</b></td><td><b>操作</b></td></tr>' +
-    data.shares.map(s =>
-      '<tr><td style="padding:6px;border-bottom:1px solid #eee"><a href="/' + s.shortId + '" target="_blank">' + (s.title || s.shortId) + '</a></td>' +
-      '<td style="padding:6px;border-bottom:1px solid #eee">' + (s.createdAt || '').slice(0, 10) + '</td>' +
-      '<td style="padding:6px;border-bottom:1px solid #eee">' +
-      '<button class="small" onclick="copyLink(\\'' + s.shareUrl + '\\')">复制链接</button> ' +
-      '<button class="small" onclick="del(\\'' + s.shortId + '\\')">删除</button></td></tr>'
-    ).join('');
+  const table = document.getElementById('shares');
+  const frag = document.createDocumentFragment();
+  frag.appendChild(mkHeaderRow(['标题', '时间', '操作']));
+  for (const s of data.shares) {
+    frag.appendChild(mkRow([
+      mkShareLink(s.shortId, s.title),
+      (s.createdAt || '').slice(0, 10),
+      [
+        mkBtn('复制链接', () => copyLink(s.shareUrl)),
+        document.createTextNode(' '),
+        mkBtn('删除', () => del(s.shortId)),
+      ]
+    ]));
+  }
+  table.replaceChildren(frag);
 }
-window.copyLink = async (url) => { await navigator.clipboard.writeText(url); showMsg('链接已复制', true); };
-window.del = async (id) => { await call('/api/me/shares/' + id, 'DELETE'); load(); };
 document.getElementById('copyToken').onclick = async () => {
   await navigator.clipboard.writeText(token);
   showMsg('token 已复制，可用于脚本/API 调用', true);
@@ -170,13 +270,14 @@ document.getElementById('logout').onclick = async () => {
   location.href = '/login';
 };
 if (token) { load().catch(() => {}); }
-`);
-// /settings 已废弃：设置 UI 迁入浏览器扩展 options 页（改动经 /api/me/settings 同步）。
+`
+};
+// /settings 已废弃：设置 UI 迁入浏览器扩展 options 页（配置与 API Key 仅存浏览器本地）。
 // 此页仅提示用户迁移，不再渲染编辑表单。
 const SETTINGS_NOTICE_PAGE = `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><title>设置已迁移</title></head>
 <body style="font-family:system-ui;max-width:520px;margin:80px auto;padding:0 20px;color:#333;line-height:1.8">
   <h1 style="font-size:20px">设置已迁移到浏览器扩展</h1>
-  <p>LLM 连接与 AI 字段设置现已内置于浏览器扩展：点击工具栏扩展图标 →「设置」，在扩展设置页中编辑，改动会自动同步到服务器。</p>
+  <p>LLM 连接与 AI 字段设置现已内置于浏览器扩展：点击工具栏扩展图标 →「设置」，在扩展设置页中编辑，配置与 API Key 仅保存在你的浏览器本地。</p>
   <p style="color:#888;font-size:13px">本网页 /settings 页已停用。</p>
 </body></html>`;
 
@@ -203,6 +304,7 @@ const PRIVACY_STYLE = `
 `;
 
 function privacyPage(contact) {
+  const safeContact = escapeHtml(contact);
   return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>隐私政策 - 网页分享</title><style>${PRIVACY_STYLE}</style></head>
@@ -269,25 +371,44 @@ function privacyPage(contact) {
 <p>政策如有变更，我们会更新本页顶部的「最近更新」日期；涉及数据用途的重大变更会在扩展内显著提示。</p>
 
 <h2>9. 联系方式</h2>
-<p>隐私相关问题、数据删除请求：<a href="mailto:${contact}">${contact}</a></p>
+<p>隐私相关问题、数据删除请求：<a href="mailto:${safeContact}">${safeContact}</a></p>
 
 <h2>English summary</h2>
-<p class="muted">This extension saves a web page you choose and creates a share link. Data processed: the page you capture, your account credentials (hashed), and the content you save. AI summaries are generated by calling <em>your own</em> configured AI provider directly from your browser — your API key is stored only locally. We run no analytics or ads, never sell data, and never use your content for model training. Sharing content is rendered on a separate content domain from the account UI. You can delete any share in <a href="/app">My clips</a> or email us to delete your account. Contact: <a href="mailto:${contact}">${contact}</a>.</p>
+<p class="muted">This extension saves a web page you choose and creates a share link. Data processed: the page you capture, your account credentials (hashed), and the content you save. AI summaries are generated by calling <em>your own</em> configured AI provider directly from your browser — your API key is stored only locally. We run no analytics or ads, never sell data, and never use your content for model training. Sharing content is rendered on a separate content domain from the account UI. You can delete any share in <a href="/app">My clips</a> or email us to delete your account. Contact: <a href="mailto:${safeContact}">${safeContact}</a>.</p>
 <p class="muted" style="margin-top:24px"><a href="/">返回首页</a></p>
 </main></body></html>`;
 }
 
+function accountPageHeaders(nonce) {
+  const scriptSrc = nonce ? `'nonce-${nonce}'` : "'none'";
+  return {
+    "Content-Type": "text/html; charset=utf-8",
+    "Content-Security-Policy": `default-src 'self'; script-src ${scriptSrc}; style-src 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`,
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer"
+  };
+}
+
 export function handlePage(path, env) {
   const contact = String((env && env.PRIVACY_CONTACT) || "privacy@example.com").trim() || "privacy@example.com";
-  const pages = {
-    "/register": REGISTER_PAGE,
-    "/login": LOGIN_PAGE,
-    "/admin": ADMIN_PAGE,
-    "/app": APP_PAGE,
+  const scriptedPages = {
+    "/register": REGISTER_SPEC,
+    "/login": LOGIN_SPEC,
+    "/admin": ADMIN_SPEC,
+    "/app": APP_SPEC
+  };
+  if (scriptedPages[path]) {
+    const spec = scriptedPages[path];
+    const nonce = generateNonce();
+    const html = pageShell(spec.title, spec.body, spec.script, nonce);
+    return new Response(html, { headers: accountPageHeaders(nonce) });
+  }
+  const staticPages = {
     "/settings": SETTINGS_NOTICE_PAGE,
     "/privacy": privacyPage(contact)
   };
-  const html = pages[path];
+  const html = staticPages[path];
   if (!html) return new Response("Not Found", { status: 404 });
-  return new Response(html, { headers: { "Content-Type": "text/html; charset=utf-8" } });
+  return new Response(html, { headers: accountPageHeaders(null) });
 }

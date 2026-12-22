@@ -3,8 +3,6 @@ import { handleHomePage, handleShare, handleUpload, handleView, handleMyShares, 
 import { handleUploadAsset, handleAssetView } from "./assets.js";
 import { handleRegister, handleLogin, handleLogout } from "./auth.js";
 import { handleAdminUsers, handleAdminUserAction, handleAdminShares, handleAdminDeleteShare, handleAdminMigrateShares } from "./admin.js";
-import { handleGetSettings, handlePutSettings, handleLlmTest } from "./settings.js";
-import { handleSummarize } from "./summarize.js";
 import { handlePage } from "./pages.js";
 
 /**
@@ -62,10 +60,6 @@ export default {
     if (path.startsWith("/api/admin/shares/") && request.method === "DELETE")
       return handleAdminDeleteShare(request, env, path.slice("/api/admin/shares/".length));
     if (path === "/api/admin/migrate-shares" && request.method === "POST") return handleAdminMigrateShares(request, env);
-    if (path === "/api/me/settings" && request.method === "GET") return handleGetSettings(request, env);
-    if (path === "/api/me/settings" && request.method === "PUT") return handlePutSettings(request, env);
-    if (path === "/api/me/llm-test" && request.method === "POST") return handleLlmTest(request, env);
-    if (path === "/api/summarize" && request.method === "POST") return handleSummarize(request, env);
     if (["/register", "/login", "/admin", "/app", "/settings", "/privacy"].includes(path) && request.method === "GET")
       return handlePage(path, env);
 

@@ -157,6 +157,19 @@ test("账户域: /app 等页面与 API 命名空间照旧（不被隔离影响�
   const notFound = await get(`https://${APP}/api/list`, makeEnv());
   assert.equal(notFound.status, 404);
 
+  // 已移除的遗留服务端 LLM 代理/设置接口一律返回 404（含开放/本地模式）
+  for (const [method, p] of [
+    ["GET", "/api/me/settings"],
+    ["PUT", "/api/me/settings"],
+    ["POST", "/api/me/llm-test"],
+    ["POST", "/api/summarize"]
+  ]) {
+    const rProd = await worker.fetch(new Request(`https://${APP}${p}`, { method }), makeEnv(), {});
+    assert.equal(rProd.status, 404, `账户域 ${method} ${p} 已下线，应返回 404`);
+    const rLocal = await worker.fetch(new Request(`http://localhost:8787${p}`, { method }), makeEnv(), {});
+    assert.equal(rLocal.status, 404, `本地/开放模式 ${method} ${p} 已下线，应返回 404`);
+  }
+
   const robots = await get(`https://${APP}/robots.txt`, makeEnv());
   assert.equal(robots.status, 200);
   const robotsTxt = await robots.text();

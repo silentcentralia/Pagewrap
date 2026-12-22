@@ -1,9 +1,8 @@
 // worker/test/integration.mjs
-// 用法: node test/integration.mjs   （需 mock LLM + 双实例 wrangler dev 在跑）
-// 启动（wrangler v4+ 需给开放模式实例独立 --persist-to，否则共享本地 D1 报 SQLITE_BUSY；LLM 环境变量注入 mock）：
-//   终端0: cd worker && node test/mock-llm.mjs 8799
-//   终端1: cd worker && wrangler dev --port 8789 --var LLM_API_BASE:http://localhost:8799 --var LLM_API_KEY:mock --var LLM_MODEL:mock-model
-//   终端2: cd worker && wrangler dev --port 8790 --var ADMIN_USERNAME:"" --var LLM_API_BASE:http://localhost:8799 --var LLM_API_KEY:mock --var LLM_MODEL:mock-model --persist-to .wrangler/state-open
+// 用法: node test/integration.mjs   （需双实例 wrangler dev 在跑）
+// 启动（wrangler v4+ 需给开放模式实例独立 --persist-to，否则共享本地 D1 报 SQLITE_BUSY）：
+//   终端1: cd worker && wrangler dev --port 8789
+//   终端2: cd worker && wrangler dev --port 8790 --var ADMIN_USERNAME:"" --persist-to .wrangler/state-open
 //   运行:  WORKER_URL=http://localhost:8789 OPEN_URL=http://localhost:8790 node test/integration.mjs
 import { execSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -194,67 +193,16 @@ async function main() {
   const badId = await api("/ab$cd");
   assert(badId.status === 400, "无效短 ID 返回 400（矩阵边界）");
 
-  console.log("== 用户设置 /api/me/settings ==");
-  const setNoToken = await api("/api/me/settings");
-  assert(setNoToken.status === 401, "无 token GET settings 401");
-  const setAdmin = await api("/api/me/settings", { token: adminToken });
-  assert(setAdmin.status === 403, "admin GET settings 403");
-  const getDefault = await api("/api/me/settings", { token: userToken });
-  assert(getDefault.status === 200 && getDefault.json.settings.hasApiKey === false, "未配置时 hasApiKey=false");
-  assert(("llmApiKey" in getDefault.json.settings) === false, "明文 key 永不回传");
-  assert(typeof getDefault.json.settings.globalLlmConfigured === "boolean", "GET settings 返回 globalLlmConfigured 布尔");
-  assert(getDefault.json.settings.fields.summary && getDefault.json.settings.fields.outline, "默认字段集完整");
-  assert(getDefault.json.settings.fields.summary.outputType === "rich_text", "默认字段含 outputType 类型");
-
-  const putBad = await api("/api/me/settings", { method: "PUT", token: userToken, body: { llmApiBase: "ftp://x" } });
-  assert(putBad.status === 400, "非法 base 400");
-  const putOk = await api("/api/me/settings", { method: "PUT", token: userToken, body: { llmApiBase: "https://u.example/v1", llmApiKey: "sk-user", llmModel: "m1", fields: { summary: { prompt: "自定义 {{content}}", enabled: false } } } });
-  assert(putOk.status === 200 && putOk.json.settings.hasApiKey === true, "PUT 成功且 hasApiKey=true");
-  assert(typeof putOk.json.settings.globalLlmConfigured === "boolean", "PUT settings 返回 globalLlmConfigured 布尔");
-  const getAfter = await api("/api/me/settings", { token: userToken });
-  assert(getAfter.json.settings.llmApiBase === "https://u.example/v1", "PUT 后 base 生效");
-  assert(getAfter.json.settings.fields.summary.prompt === "自定义 {{content}}", "PUT 后字段 prompt 生效");
-  assert(getAfter.json.settings.fields.summary.enabled === false, "PUT 后字段 enabled 生效");
-  // F26 起 fields 为全量替换语义（options 编辑器整表 PUT）——未含的字段不保留
-  assert(getAfter.json.settings.fields.keypoints === undefined && getAfter.json.settings.fields.outline === undefined, "PUT 部分字段按全量替换（未含字段不保留）");
-
-  const putKeep = await api("/api/me/settings", { method: "PUT", token: userToken, body: { llmApiKey: "" } });
-  assert(putKeep.json.settings.hasApiKey === true, "空 key PUT 保留原值");
-
-  console.log("== 摘要 /api/summarize ==");
-  const sumNoToken = await api("/api/summarize", { method: "POST", body: { text: "hello" } });
-  assert(sumNoToken.status === 401, "无 token summarize 401");
-  const sumAdmin = await api("/api/summarize", { method: "POST", token: adminToken, body: { text: "hello" } });
-  assert(sumAdmin.status === 403, "admin summarize 403");
-  const sumEmpty = await api("/api/summarize", { method: "POST", token: userToken, body: { text: "  " } });
-  assert(sumEmpty.status === 400, "空 text 400");
-
-  // F26 起 fields 为全量替换语义——先重置为全启用（新默认键 + outputType），
-  // 保证后续「用户 key 优先 502」与「全局回退」断言有启用字段可调 LLM：
-  const resetFields = await api("/api/me/settings", { method: "PUT", token: userToken, body: {
-    fields: {
-      summary:      { prompt: "用中文总结 {{content}}", enabled: true },
-      outline:      { prompt: "大纲 {{content}}", outputType: "outline", enabled: true },
-      key_points:   { prompt: "关键观点 {{content}}", outputType: "bullet_list", enabled: true },
-      action_items: { prompt: "行动建议 {{content}}", outputType: "task_list", enabled: true } } } });
-  assert(resetFields.status === 200, "重置字段为全启用（新契约字段 + outputType）");
-
-  // 用户 key 仍为 sk-user（base=https://u.example/v1，不可达）→ 验证「用户 key 优先」走不可达 base 返回 502：
-  const sumUserBad = await api("/api/summarize", { method: "POST", token: userToken, body: { text: "abc" } });
-  assert(sumUserBad.status === 502, "用户自配 key 优先（不可达 base → 502），证明未走全局 env");
-
-  // 清空用户 key（空 key PUT 会保留原值，故直接改 D1）→ 回退全局 env（mock）→ 200
-  queryD1(`UPDATE user_settings SET llm_api_key = '' WHERE user_id = ${target.id}`);
-  const sumGlobal = await api("/api/summarize", { method: "POST", token: userToken, body: { text: "hello world" } });
-  assert(sumGlobal.status === 200 && sumGlobal.json.success, "回退全局 env 成功");
-  // 字符串类型字段（rich_text）直接收 mock 原文（含 GLOBAL 标记）：
-  assert(typeof sumGlobal.json.fields.summary === "string" && sumGlobal.json.fields.summary.includes("GLOBAL"), "rich_text 字段来自全局 mock（GLOBAL 标记）");
-  // mock 只返回纯文本 → 结构化类型 JSON.parse 失败 → 该字段标 {error}（不再有 mergeValues 过滤为空数组）：
-  for (const k of ["outline", "key_points", "action_items"]) {
-    assert(sumGlobal.json.fields[k] && sumGlobal.json.fields[k].error, `结构化字段 ${k} mock 非 JSON → {error} 标记`);
+  console.log("== 遗留 LLM 代理接口已移除 ==");
+  for (const [method, p] of [
+    ["GET", "/api/me/settings"],
+    ["PUT", "/api/me/settings"],
+    ["POST", "/api/me/llm-test"],
+    ["POST", "/api/summarize"]
+  ]) {
+    const gone = await api(p, { method, token: userToken });
+    assert(gone.status === 404, `已移除接口 ${method} ${p} 返回 404`);
   }
-  // 新契约附带 formats/labels（渲染器凭此渲染）：
-  assert(sumGlobal.json.formats.summary === "rich_text" && sumGlobal.json.labels.summary === "摘要", "summarize 返回 formats/labels 契约");
 
   console.log("== 分享页 字段渲染（新契约 {fields,formats,labels}）==");
   const sumShare = await api("/api/share", { method: "POST", token: userToken, body: {
@@ -438,10 +386,7 @@ async function main() {
     const openDelAdminShare = await api("/api/admin/shares/abc", { base: OPEN, method: "DELETE" });
     assert(openDelAdminShare.status === 503, "开放模式 DELETE /api/admin/shares/{id} 503");
     const openSum = await api("/api/summarize", { base: OPEN, method: "POST", body: { text: "open hello" } });
-    assert(openSum.status === 200 && openSum.json.success, "开放模式 summarize 免认证走全局 env");
-    // 开放模式无用户设置 → 默认字段集；字符串类型字段收 mock 原文（含 GLOBAL 标记），结构化类型收 {error} 标记
-    assert(typeof openSum.json.fields.summary === "string" && openSum.json.fields.summary.includes("GLOBAL"), "开放模式字符串字段来自全局 mock");
-    assert(openSum.json.fields.outline && openSum.json.fields.outline.error && openSum.json.fields.key_points && openSum.json.fields.key_points.error, "开放模式结构化字段 mock 非 JSON → {error} 标记");
+    assert(openSum.status === 404, "开放模式已移除的 /api/summarize 返回 404");
   }
 
   console.log(`\n结果: ${passed} 通过, ${failed} 失败`);
