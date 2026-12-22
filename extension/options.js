@@ -80,7 +80,7 @@ const aboutVersionEl = document.getElementById('aboutVersion');
 const aboutGithubLinkEl = document.getElementById('aboutGithubLink');
 
 function initAboutSection() {
-  let ver = '1.1.0';
+  let ver = '1.1.1';
   try {
     const m = chrome && chrome.runtime && typeof chrome.runtime.getManifest === 'function' ? chrome.runtime.getManifest() : null;
     if (m && m.version) ver = m.version;

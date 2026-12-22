@@ -1,6 +1,6 @@
 {
   "name": "web-share-extension",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "网页分享助手浏览器扩展 - 支持 Chrome 和 Firefox",
   "private": true,
   "scripts": {
