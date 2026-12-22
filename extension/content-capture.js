@@ -11,12 +11,13 @@
  *     throwIfCaptureAborted() 询问，不直接读标志（把隐式全局依赖收成具名接口）；
  *   - 顶层 const 只在本文件内用；重名在浏览器会让整个文件 SyntaxError 不执行。
  */
-async function captureFullPage(includeImages) {
+async function captureFullPage(includeImages, opts = null) {
   reportCaptureProgress('serialize', {});
   // 浏览器实际显示（currentSrc）的图 URL，按 document.images 文档序传给 embedImages——
   // 供其内嵌"当前视口选中的 srcset 图"，保证长宽比与 width/height 框一致（防拉伸）
   const liveSrcs = Array.from(document.images).map(img => img.currentSrc);
-  const doc = new DOMParser().parseFromString(document.documentElement.outerHTML, "text/html");
+  const rawHtml = document.documentElement.outerHTML;
+  const doc = new DOMParser().parseFromString(rawHtml, "text/html");
   stripNoScripts(doc); // 前置移除 <noscript>：其内容经序列化→重解析从文本变真元素，会让克隆 img 序比 live document.images 多（BBC 分析像素即此）→ embedImages 索引对齐整页错位 + DOMPurify 拆壳成裸坏图
   // 再移除克隆里「live 无对应 src+alt」的 img——head 里 <noscript><img> 内容在 DOMParser 重解析时被
   // foster-parent 到 body 直下（不在任何 <noscript> 里，stripNoScripts 顾不到），是克隆比 live
@@ -33,17 +34,26 @@ async function captureFullPage(includeImages) {
   bakeInlineSvgSizes(doc, document); // 从 live 读内联 svg 实测尺寸烘进快照（防 h-[Npx] 类规则剥后 logo 撑爆）
   freezeRootFontSize(doc, document); // 把 live 计算后的 html/body 根字号烘进快照（防组件作用域 62.5% 规则剥后整页字过小）
   const baseUrl = document.baseURI;
-  const budget = createBudget(doc.documentElement.outerHTML);
+  const budget = createBudget(rawHtml);
   throwIfCaptureAborted(); // serialize/克隆这段同步可能耗时，期间取消 → 在此立即中止，不浪费后续 Fetch
   await inlineStylesheets(doc, baseUrl, budget); // 内部经 runPool 报 styles k/total
   throwIfCaptureAborted();
+  const trustedAssets = includeImages ? createTrustedAssetRegistry() : null;
   if (includeImages) {
-    await embedImages(doc, baseUrl, budget, liveSrcs); // 内部经 runPool 报 images k/N
-    await embedInlineBackgrounds(doc, baseUrl, budget); // inline style url()（background-image 卡片缩略图等）同内嵌
+    await embedImages(doc, baseUrl, budget, liveSrcs, trustedAssets); // 内部经 runPool 报 images k/N
+    await embedInlineBackgrounds(doc, baseUrl, budget, trustedAssets); // inline style url()（background-image 卡片缩略图等）同内嵌
   }
   throwIfCaptureAborted();
   applyLayoutFixes(doc);
   reportCaptureProgress('postprocess', {});
+  if (opts && opts.returnDoc) {
+    return {
+      doc,
+      trustedAssets,
+      title: document.title,
+      url: window.location.href
+    };
+  }
   return {
     html: doc.documentElement.outerHTML,
     title: document.title,
@@ -54,13 +64,13 @@ async function captureFullPage(includeImages) {
 /**
  * 抓取主要内容 - 使用简单的阅读模式提取
  */
-async function captureMainContent(includeImages) {
+async function captureMainContent(includeImages, opts = null) {
   // 尝试使用智能提取
   const article = extractArticleContent();
 
   if (!article) {
     // 如果智能提取失败，回退到完整页面
-    return captureFullPage(includeImages);
+    return captureFullPage(includeImages, opts);
   }
 
   let html = buildArticleHtml(article);
@@ -134,8 +144,200 @@ function postProcessArticleHtml(html) {
   return doc.documentElement.outerHTML;
 }
 
+/** 生成单次消毒使用的不可预测随机占位 nonce，防恶意页面预埋固定属性错位回填 */
+function generateSanitizeNonce() {
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+      const bytes = new Uint8Array(8);
+      crypto.getRandomValues(bytes);
+      return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    }
+  } catch {}
+  return Math.random().toString(36).slice(2, 10) + Math.random().toString(36).slice(2, 10);
+}
+
 /**
- * 源头安全消毒：写库/上传前对抓取的 HTML 做全量净化（防属性型 XSS）。
+ * 文档级源头安全消毒：直接接收内存 Document 或 HTML 字符串，返回消毒后的独立 Document（cdoc），
+ * 消除 captureFullPage -> sanitize -> handleCapture 之间多轮全页 outerHTML 序列化与 DOMParser 重解析。
+ *
+ * 性能与安全边界：
+ * 1) 预清洁 iframe（仅保留 https: 源，一律剥 srcdoc）；
+ * 2) 暂存 HTML 命名空间 <style>（防 DOMPurify 截断大 Tailwind 样式表，跳过 svg/math 并中和 </style）；
+ * 3) 仅暂存本次抓取经 embedImages / embedInlineBackgrounds 新拉取、且通过 isTrustedRasterDataUrl
+ *    严格位图校验（绝不含 image/svg+xml）的 base64 data URL，避免 DOMPurify 扫描几十 MB 位图；
+ *    页面原有的任何 data: URL（无论位图或 svg/html）绝不进入暂存，完整接受 DOMPurify 净化；
+ * 4) DOMPurify.sanitize(doc.documentElement, { WHOLE_DOCUMENT: true, RETURN_DOM: true, ... }) 直接在 DOM
+ *    树上完成净化，返回消毒后节点并挂入独立 Document（绝不触碰 live document），再把暂存回填到 cdoc。
+ */
+function sanitizeCapturedDocument(input, trustedAssets = null) {
+  if (!input) return null;
+  const isDoc = typeof input === 'object' && input.nodeType === 9;
+  if (typeof DOMPurify === 'undefined') {
+    if (isDoc) return input;
+    if (typeof input === 'string' && typeof DOMParser !== 'undefined') {
+      return new DOMParser().parseFromString(input, 'text/html');
+    }
+    return input;
+  }
+  const purifyBaseOpts = {
+    WHOLE_DOCUMENT: true,
+    // iframe 默认是 DOMPurify 的剥除对象，显式加回来保留（预清洁已把不合格的剥掉）
+    ADD_TAGS: ['iframe'],
+    ADD_ATTR: ['allow', 'allowfullscreen', 'loading', 'referrerpolicy', 'width', 'height', 'title', 'scrolling', 'frameborder']
+  };
+  try {
+    let doc = null;
+    if (isDoc) {
+      doc = input;
+    } else if (typeof DOMParser !== 'undefined') {
+      doc = new DOMParser().parseFromString(String(input), 'text/html');
+    } else {
+      return DOMPurify.sanitize(String(input), purifyBaseOpts);
+    }
+
+    // 预清洁 iframe：先按「任意 https」策略在 DOM 上收口（DOMPurify 的 uponSanitizeElement hook
+    // 里 node.remove() 在官方 re-serialize 时不生效，故在喂给 DOMPurify 前先剥掉不合格 iframe）。
+    // 保留：src 存在且解析为 https: 的 iframe（含协议相对 //host 在 https 页 = https）；
+    // 剥：无 src / about:blank / http: / data: / javascript:。srcdoc 一律剥（可内联脚本的 XSS 载体）。
+    const iframes = doc.querySelectorAll('iframe');
+    for (const f of Array.from(iframes)) {
+      f.removeAttribute('srcdoc');
+      const src = f.getAttribute('src');
+      let keep = false;
+      try { keep = !!src && new URL(src, 'https://x/').protocol === 'https:'; } catch {}
+      if (!keep) f.parentNode && f.parentNode.removeChild(f);
+    }
+
+    const nonce = generateSanitizeNonce();
+    const styleAttr = 'data-ws-s-' + nonce;
+    const imgAttr = 'data-ws-i-' + nonce;
+    const bgAttr = 'data-ws-b-' + nonce;
+
+    // 保护 HTML 命名空间 <style> 的 CSS 文本（避免 DOMPurify 在超大 Tailwind 样式表上整段截断）：
+    // 跳过 <svg>/<math> 异命名空间里的 <style>（其内部实体解码可能携带 </style>），
+    // 且回填前中和 </style 闭合序列，杜绝重新序列化时的标签逃逸（mXSS）。
+    const styleCache = [];
+    for (const s of Array.from(doc.querySelectorAll('style'))) {
+      if (typeof s.closest === 'function' && s.closest('svg, math')) continue;
+      const idx = styleCache.length;
+      styleCache.push((s.textContent || '').replace(/<\/style/gi, '<\\/style'));
+      s.setAttribute(styleAttr, String(idx));
+      s.textContent = '';
+    }
+
+    // 仅对本次抓取新内嵌、严格通过位图 MIME 校验（不含 SVG）的 data URL 做消毒期暂存；
+    // 页面原有 data: URL 绝不进入 trustedAssets，仍完整经由 DOMPurify 审查。
+    const imgCache = [];
+    const bgCache = [];
+    if (isDoc && trustedAssets) {
+      if (trustedAssets.imgEls && typeof trustedAssets.imgEls.forEach === 'function') {
+        trustedAssets.imgEls.forEach((dataUrl, img) => {
+          if (!img || img.ownerDocument !== doc) return;
+          if (!isTrustedRasterDataUrl(dataUrl)) return;
+          if (img.getAttribute('src') !== dataUrl) return;
+          const idx = imgCache.length;
+          imgCache.push(dataUrl);
+          img.setAttribute(imgAttr, String(idx));
+          img.removeAttribute('src');
+        });
+      }
+      if (trustedAssets.styleUrls && typeof trustedAssets.styleUrls.forEach === 'function') {
+        trustedAssets.styleUrls.forEach((urlSet, el) => {
+          if (!el || el.ownerDocument !== doc || !urlSet) return;
+          let st = el.getAttribute('style') || '';
+          if (!st) return;
+          let changed = false;
+          for (const dataUrl of urlSet) {
+            if (!isTrustedRasterDataUrl(dataUrl)) continue;
+            const needle = `url("${dataUrl}")`;
+            if (!st.includes(needle)) continue;
+            const idx = bgCache.length;
+            bgCache.push(dataUrl);
+            st = st.split(needle).join(`url("#ws-bg-${nonce}-${idx}")`);
+            changed = true;
+          }
+          if (changed) {
+            el.setAttribute('style', st);
+            el.setAttribute(bgAttr, '1');
+          }
+        });
+      }
+    }
+
+    const cleaned = DOMPurify.sanitize(doc.documentElement, {
+      ...purifyBaseOpts,
+      RETURN_DOM: true
+    });
+
+    // 归一化为独立 Document（绝不触碰 live document）
+    let cdoc = null;
+    if (cleaned && cleaned.nodeType === 9 && cleaned !== document) {
+      cdoc = cleaned;
+    } else if (cleaned && cleaned.nodeType === 1) {
+      const owner = cleaned.ownerDocument;
+      if (owner && owner !== document && cleaned.tagName === 'HTML') {
+        if (owner.documentElement !== cleaned) {
+          owner.replaceChild(cleaned, owner.documentElement);
+        }
+        cdoc = owner;
+      } else {
+        cdoc = document.implementation.createHTMLDocument('');
+        const adopted = cdoc.adoptNode(cleaned);
+        if (adopted.tagName === 'HTML') cdoc.replaceChild(adopted, cdoc.documentElement);
+        else cdoc.body.appendChild(adopted);
+      }
+    } else if (typeof cleaned === 'string' && typeof DOMParser !== 'undefined') {
+      cdoc = new DOMParser().parseFromString(cleaned, 'text/html');
+    }
+    if (!cdoc || !cdoc.documentElement) {
+      throw new Error('DOMPurify returned invalid document');
+    }
+
+    // 把占位的空 <style> 填回安全的 CSS 原文并清除临时占位属性
+    if (styleCache.length) {
+      for (const s of Array.from(cdoc.querySelectorAll(`style[${styleAttr}]`))) {
+        const i = Number(s.getAttribute(styleAttr));
+        s.removeAttribute(styleAttr);
+        if (typeof s.closest === 'function' && s.closest('svg, math')) continue;
+        if (styleCache[i] != null) s.textContent = styleCache[i];
+      }
+    }
+    // 填回暂存的新内嵌位图 <img src>（仅限 HTML 命名空间 img，并清除临时属性）
+    if (imgCache.length) {
+      for (const img of Array.from(cdoc.querySelectorAll(`img[${imgAttr}]`))) {
+        const i = Number(img.getAttribute(imgAttr));
+        img.removeAttribute(imgAttr);
+        if (img.namespaceURI === 'http://www.w3.org/1999/xhtml' && imgCache[i] != null) {
+          img.setAttribute('src', imgCache[i]);
+        }
+      }
+    }
+    // 填回暂存的新内嵌位图 inline style background url() 并清除临时属性
+    if (bgCache.length) {
+      const bgPlaceholderRe = new RegExp(`url\\(\\s*(['"]?)#ws-bg-${nonce}-(\\d+)\\1\\s*\\)`, 'g');
+      for (const el of Array.from(cdoc.querySelectorAll(`[${bgAttr}]`))) {
+        el.removeAttribute(bgAttr);
+        const st = el.getAttribute('style');
+        if (!st) continue;
+        const restored = st.replace(bgPlaceholderRe, (m, _q, idxStr) => {
+          const u = bgCache[Number(idxStr)];
+          return u != null ? `url("${u}")` : m;
+        });
+        if (restored !== st) el.setAttribute('style', restored);
+      }
+    }
+
+    return cdoc;
+  } catch (e) {
+    // fail-closed：安全消毒异常时不得放行未消毒原始 HTML
+    console.warn('[web-share] DOMPurify sanitize failed:', e);
+    throw new Error('页面安全消毒失败，已中止抓取');
+  }
+}
+
+/**
+ * 源头安全消毒（字符串接口，供 main/selection 模式及单测直接调用）：
+ * 写库/上传前对抓取的 HTML 做全量净化（防属性型 XSS）。
  * WHOLE_DOCUMENT 保留 <html>/<head>/<style> 与内联 CSS（自包含抓取的关键），只剥代码执行面：
  * <script>、on* 事件属性、javascript: URL、<form>/<input>/<button>/<object>/<embed> 等。
  * iframe：默认 DOMPurify 全剥——用户裁定（2026-08-23）为还原视频嵌入，**放行任意 https iframe**
@@ -144,62 +346,9 @@ function postProcessArticleHtml(html) {
  */
 function sanitizeCapturedHtml(html) {
   if (!html || typeof DOMPurify === 'undefined') return html;
-  try {
-    // 预清洁 iframe：先按「任意 https」策略在 DOM 上收口（DOMPurify 的 uponSanitizeElement hook
-    // 里 node.remove() 在官方 re-serialize 时不生效，故在喂给 DOMPurify 前先剥掉不合格 iframe）。
-    // 保留：src 存在且解析为 https: 的 iframe（含协议相对 //host 在 https 页 = https）；
-    // 剥：无 src / about:blank / http: / data: / javascript:。srcdoc 一律剥（可内联脚本的 XSS 载体）。
-    let doc = null;
-    const styleCache = [];
-    // 每次消毒使用不可预测的随机占位属性名，防止恶意页面预埋固定属性错位回填
-    const markerAttr = 'data-ws-s-' + Math.random().toString(36).slice(2, 10);
-    if (typeof DOMParser !== 'undefined') {
-      doc = new DOMParser().parseFromString(html, 'text/html');
-      const iframes = doc.querySelectorAll('iframe');
-      for (const f of Array.from(iframes)) {
-        f.removeAttribute('srcdoc');
-        const src = f.getAttribute('src');
-        let keep = false;
-        try { keep = !!src && new URL(src, 'https://x/').protocol === 'https:'; } catch {}
-        if (!keep) f.parentNode && f.parentNode.removeChild(f);
-      }
-      // 保护 HTML 命名空间 <style> 的 CSS 文本（避免 DOMPurify 在超大 Tailwind 样式表上整段截断）：
-      // 跳过 <svg>/<math> 异命名空间里的 <style>（其内部实体解码可能携带 </style>），
-      // 且回填前中和 </style 闭合序列，杜绝重新序列化时的标签逃逸（mXSS）。
-      for (const s of Array.from(doc.querySelectorAll('style'))) {
-        if (typeof s.closest === 'function' && s.closest('svg, math')) continue;
-        const idx = styleCache.length;
-        styleCache.push((s.textContent || '').replace(/<\/style/gi, '<\\/style'));
-        s.setAttribute(markerAttr, String(idx));
-        s.textContent = '';
-      }
-      html = doc.documentElement.outerHTML;
-    }
-    let cleaned = DOMPurify.sanitize(html, {
-      WHOLE_DOCUMENT: true,
-      // iframe 默认是 DOMPurify 的剥除对象，显式加回来保留（预清洁已把不合格的剥掉）
-      ADD_TAGS: ['iframe'],
-      ADD_ATTR: ['allow', 'allowfullscreen', 'loading', 'referrerpolicy', 'width', 'height', 'title', 'scrolling', 'frameborder']
-    });
-    // 把占位的空 <style> 填回安全的 CSS 原文并清除临时占位属性
-    if (styleCache.length && typeof DOMParser !== 'undefined') {
-      try {
-        const cdoc = new DOMParser().parseFromString(cleaned, 'text/html');
-        for (const s of cdoc.querySelectorAll(`style[${markerAttr}]`)) {
-          if (typeof s.closest === 'function' && s.closest('svg, math')) continue;
-          const i = Number(s.getAttribute(markerAttr));
-          s.removeAttribute(markerAttr);
-          if (styleCache[i] != null) s.textContent = styleCache[i];
-        }
-        cleaned = cdoc.documentElement.outerHTML;
-      } catch (e) { /* 回填失败则保留 DOMPurify 结果（安全降级，仅可能丢部分样式） */ }
-    }
-    return cleaned;
-  } catch (e) {
-    // fail-closed：安全消毒异常时不得放行未消毒原始 HTML
-    console.warn('[web-share] DOMPurify sanitize failed:', e);
-    throw new Error('页面安全消毒失败，已中止抓取');
-  }
+  const res = sanitizeCapturedDocument(html);
+  if (typeof res === 'string') return res;
+  return res && res.documentElement ? res.documentElement.outerHTML : '';
 }
 
 /**

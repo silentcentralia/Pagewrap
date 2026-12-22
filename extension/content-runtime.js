@@ -125,16 +125,16 @@ async function handleCapture(mode, includeImages, method) {
   let data;
   switch (mode) {
     case 'full':
-      data = await captureFullPage(includeImages);
+      data = await captureFullPage(includeImages, { returnDoc: true });
       break;
 
     case 'main':
       // 提取算法由设置决定（popup 传 method，默认 readability）：
       // Readability 为默认；选 custom 或 Readability 不可读(返回 null)时回落自研 → 完整页。
       if (method && method !== 'readability') {
-        data = await captureMainContent(includeImages);
+        data = await captureMainContent(includeImages, { returnDoc: true });
       } else {
-        data = (await captureMainContentReadability(includeImages)) || (await captureMainContent(includeImages));
+        data = (await captureMainContentReadability(includeImages)) || (await captureMainContent(includeImages, { returnDoc: true }));
       }
       break;
 
@@ -153,35 +153,45 @@ async function handleCapture(mode, includeImages, method) {
   throwIfCaptureAborted();
   // 源头全消毒：DOMPurify 在写库/上传前剥掉脚本、on* 事件属性、javascript: URL、iframe/form/button
   // 等代码执行面（WHOLE_DOCUMENT 保留内联 CSS / 结构）。三种模式统一生效。
+  // 完整页路径直接传内存 Document（不先序列化），sanitizeCapturedDocument 返回消毒后的 cdoc，
+  // 紧随的 charset 与锚点注入直接在该 cdoc 上完成，末尾只做唯一一次 outerHTML 序列化。
   reportCaptureProgress('sanitize', {});
-  data.html = sanitizeCapturedHtml(data.html);
+  const rawDoc = data.doc || null;
+  const trustedAssets = data.trustedAssets || null;
+  if ('doc' in data) delete data.doc; // 临时字段：Document 不可 structured-clone，必须剥离
+  if ('trustedAssets' in data) delete data.trustedAssets;
+  const sanitized = rawDoc
+    ? sanitizeCapturedDocument(rawDoc, trustedAssets)
+    : sanitizeCapturedDocument(data.html);
   // 消毒后补 UTF-8 charset：DOMPurify 默认剥 <meta>（在 captureFullPage 里加会被它抹掉），
   // 必须放在消毒之后——防无 charset HTTP 头/单独打开快照时中文按默认编码乱码（实测标题变 mojibake）。
-  try {
-    const pd = new DOMParser().parseFromString(data.html, "text/html");
-    ensureCharsetMeta(pd);
-    // 锚点收集范围（F36 迭代三）：完整页快照的标题/段落清单只收主内容（findMainContent 在
-    // 消毒克隆上跑，参数化 doc 后与 live 通用）——导航/侧栏标题混进锚点清单会让模型把大纲
-    // 链到页面装饰上（实测 BBC：点大纲全跳到页首侧栏）。定位失败/范围太空（无标题且 <3 个
-    // 段落块）回 body（行为同旧版）。main/selection 模式的克隆本身就是主内容，直接全 body。
-    let root = pd.body;
-    if (mode === 'full') {
-      try {
-        const mc = findMainContent(pd);
-        if (mc && mc !== pd.body &&
-            (mc.querySelector("h1, h2, h3, h4, h5, h6") || mc.querySelectorAll("p, li, blockquote, pre, dd").length >= 3)) {
-          root = mc;
-        }
-      } catch (_) { /* 主内容定位失败不阻断 */ }
-    }
-    data.headings = injectHeadingAnchors(pd, root);       // 标题锚点注入 + heading 清单（F36）
-    data.paragraphs = injectParagraphAnchors(pd, root);   // 段落锚点注入 + 段落清单（F36 迭代三）
-    data.html = pd.documentElement.outerHTML;
-  } catch (e) { /* charset 补全失败不阻断（仅乱码风险，非功能性故障） */ }
-  // 补回 doctype：outerHTML 序列化（含 sanitizeCapturedHtml 里 style 回填的 reparse）会丢掉
-  // 文档类型声明，浏览器按 quirks mode 渲染快照——quirks 下 height:100% 相对视口解析，正是本
-  // 文件一堆「剥脚本后高度爆炸」修复要对抗的同一类风险；且与线上（有 doctype）渲染语义不一致。
-  // 放 try/catch 之外：解析失败时也要补（仅字符串前置，零成本）。
+  if (sanitized && sanitized.nodeType === 9) {
+    try {
+      ensureCharsetMeta(sanitized);
+      // 锚点收集范围（F36 迭代三）：完整页快照的标题/段落清单只收主内容（findMainContent 在
+      // 消毒克隆上跑，参数化 doc 后与 live 通用）——导航/侧栏标题混进锚点清单会让模型把大纲
+      // 链到页面装饰上（实测 BBC：点大纲全跳到页首侧栏）。定位失败/范围太空（无标题且 <3 个
+      // 段落块）回 body（行为同旧版）。main/selection 模式的克隆本身就是主内容，直接全 body。
+      let root = sanitized.body;
+      if (mode === 'full') {
+        try {
+          const mc = findMainContent(sanitized);
+          if (mc && mc !== sanitized.body &&
+              (mc.querySelector("h1, h2, h3, h4, h5, h6") || mc.querySelectorAll("p, li, blockquote, pre, dd").length >= 3)) {
+            root = mc;
+          }
+        } catch (_) { /* 主内容定位失败不阻断 */ }
+      }
+      data.headings = injectHeadingAnchors(sanitized, root);       // 标题锚点注入 + heading 清单（F36）
+      data.paragraphs = injectParagraphAnchors(sanitized, root);   // 段落锚点注入 + 段落清单（F36 迭代三）
+    } catch (e) { /* charset/锚点补全失败不阻断（仅乱码风险，非功能性故障） */ }
+    data.html = sanitized.documentElement ? sanitized.documentElement.outerHTML : '';
+  } else if (typeof sanitized === 'string') {
+    data.html = sanitized;
+  }
+  // 补回 doctype：outerHTML 序列化会丢掉文档类型声明，浏览器按 quirks mode 渲染快照——
+  // quirks 下 height:100% 相对视口解析，正是本文件一堆「剥脚本后高度爆炸」修复要对抗的同一类风险；
+  // 且与线上（有 doctype）渲染语义不一致。放 try/catch 之外：解析失败时也要补（仅字符串前置，零成本）。
   data.html = withDoctype(data.html);
   // 所有模式统一附加页面元数据（标题/作者/发布时间/站点等）
   data.meta = extractMetadata();

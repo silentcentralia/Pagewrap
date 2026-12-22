@@ -44,6 +44,19 @@ async function processImages(html) {
 const MAX_EMBED_BUDGET = 48 * 1024 * 1024; // 成品 HTML 预算（< 50MB 上传上限）
 const MAX_ASSET_BYTES = 25 * 1024 * 1024;  // 单张资源上限（源字节），更大跳过保留远程
 
+// 仅允许安全位图 raster 图片的 base64 data URL 走消毒暂存通道（严禁 image/svg+xml、text/html 等可执行载体）
+const TRUSTED_RASTER_DATA_URL_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon);base64,[A-Za-z0-9+/=]+$/i;
+
+/** 校验 data URL 是否为严格合法的非 SVG 位图 base64（供消毒期暂存边界检查，跨文件共享） */
+function isTrustedRasterDataUrl(url) {
+  return typeof url === 'string' && TRUSTED_RASTER_DATA_URL_RE.test(url);
+}
+
+/** 创建单次抓取的可信新内嵌资源登记表（仅登记本次新抓取的合规位图，绝不登记页面原有 data: URL） */
+function createTrustedAssetRegistry() {
+  return { imgEls: new Map(), styleUrls: new Map() };
+}
+
 // ---- SSRF 防护（与 background.js 同源规则）：内容脚本直连资源/样式表前同样拒绝非公网 https 地址 ----
 const CONTENT_BLOCKED_IPV4 = [
   /^0\./,
@@ -185,7 +198,7 @@ const CSS_URL_CONCURRENCY = 4;
  * 修「一份 stylesheet 串行拉几十上百个 url()」的 30s 卡顿（原实现 for/await 串行逐 url() fetch）。
  * 预算并发越界有界（去重后 ≤CSS_URL_CONCURRENCY 在途），48MB 预算相对 50MB 上传上限留余量。
  */
-async function rewriteCssUrls(css, base, budget) {
+async function rewriteCssUrls(css, base, budget, onEmbedded = null) {
   // 1) 解析出每个 url(...) 的位置与引用（保持原文顺序）
   const items = [];
   let m;
@@ -222,6 +235,7 @@ async function rewriteCssUrls(css, base, budget) {
     out += css.slice(last, it.start);
     if (dataUrl) {
       budget.spend(dataUrl.length - it.ref.length);
+      if (onEmbedded) onEmbedded(dataUrl);
       out += `url("${dataUrl}")`;
     } else {
       out += css.slice(it.start, it.end);
@@ -293,7 +307,7 @@ function parseSrcset(srcset) {
  * 4) <picture> 的 <source> 直接移除——内层 <img> 已按浏览器实际选中的图内嵌，保留 source 会让分享页
  *    按媒体查询重选远程图（非自包含、且可能换成长宽比不同的图）。
  */
-async function embedImages(doc, baseUrl, budget, liveSrcs = []) {
+async function embedImages(doc, baseUrl, budget, liveSrcs = [], trustedAssets = null) {
   const imgs = Array.from(doc.querySelectorAll("img")).slice(0, MAX_EMBED_IMAGES);
   const total = imgs.length;
   // 对齐守卫：live document.images 与克隆 img 集合只有「无 <noscript> 额外图」时才逐位相等（BBC 页
@@ -328,6 +342,9 @@ async function embedImages(doc, baseUrl, budget, liveSrcs = []) {
     img.removeAttribute("data-lazy-src");
     img.removeAttribute("loading");
     img.setAttribute("src", dataUrl);
+    if (trustedAssets && trustedAssets.imgEls && isTrustedRasterDataUrl(dataUrl)) {
+      trustedAssets.imgEls.set(img, dataUrl);
+    }
   }, (done) => reportCaptureProgress('images', { done, total }));
   for (const source of Array.from(doc.querySelectorAll("picture source"))) source.remove();
 }
@@ -342,15 +359,21 @@ async function embedImages(doc, baseUrl, budget, liveSrcs = []) {
  * 外链 url() 同一语法，直接复用 rewriteCssUrls（并发拉取 + 去重 + 保序 + 预算记账；data:/# 跳过），
  * 把改写后的 CSS 写回元素 style 属性。
  */
-async function embedInlineBackgrounds(doc, baseUrl, budget) {
+async function embedInlineBackgrounds(doc, baseUrl, budget, trustedAssets = null) {
   // 用 [style] + JS 过滤而非 [style*="url("]：部分解析器对属性值字符串里的 url( 有函数 token 歧义。
   const els = Array.from(doc.querySelectorAll("[style]"))
     .filter(el => /url\(/.test(el.getAttribute("style") || ""));
   await runPool(els, async (el) => {
     if (isCaptureAborted() || budget.exhausted()) return;
     const st = el.getAttribute("style") || "";
-    const rewritten = await rewriteCssUrls(st, baseUrl, budget);
-    if (rewritten !== st) el.setAttribute("style", rewritten);
+    const embeddedUrls = trustedAssets && trustedAssets.styleUrls ? new Set() : null;
+    const rewritten = await rewriteCssUrls(st, baseUrl, budget, embeddedUrls ? (dataUrl) => {
+      if (isTrustedRasterDataUrl(dataUrl)) embeddedUrls.add(dataUrl);
+    } : null);
+    if (rewritten !== st) {
+      el.setAttribute("style", rewritten);
+      if (embeddedUrls && embeddedUrls.size) trustedAssets.styleUrls.set(el, embeddedUrls);
+    }
   }, undefined, CSS_URL_CONCURRENCY);
 }
 
