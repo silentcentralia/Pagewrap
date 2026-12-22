@@ -211,17 +211,178 @@ test("sanitizeMeta: 白名单键 + 截断 + 非字符串忽略 + 非对象返回
   assert.equal("empty" in out, false, "空白串忽略");
 });
 
-test("handleShare: 开放模式 R2 对象含 meta 与 summaryJson", async () => {
+// 模拟真实 R2ObjectBody：单次消费约束（重复调 text()/json() 抛 TypeError），并暴露 body 流
+function makeR2Object(rawString, customMetadata = {}) {
+  let consumed = false;
+  const consume = () => {
+    if (consumed) throw new TypeError("Body has already been used");
+    consumed = true;
+    return rawString;
+  };
+  return {
+    customMetadata,
+    get body() {
+      const text = consume();
+      return new ReadableStream({
+        start(c) {
+          c.enqueue(new TextEncoder().encode(text));
+          c.close();
+        }
+      });
+    },
+    text: async () => consume(),
+    json: async () => JSON.parse(consume()),
+    get consumed() { return consumed; }
+  };
+}
+
+test("handleShare: 写入时完成消毒与包装，R2 存成品 HTML（wrapped=1 + text/html; charset=utf-8），读路径零缓冲流式直出", async () => {
   const { env, puts } = makeEnv();
   const res = await handleShare(makeShareRequest({
-    html: "<p>x</p>", title: "t", url: "https://e.com",
+    html: '<script>evil()</script><img src="https://x/a.png" onerror="xss()"><p>正文</p>',
+    title: "测试页",
+    url: "https://e.com/page",
     meta: { author: "a", description: "d" },
-    summaryJson: { fields: { s: "x" }, formats: { s: "rich_text" }, labels: { s: "摘要" } },
+    summaryJson: { fields: { s: "**重点**" }, formats: { s: "rich_text" }, labels: { s: "摘要" } },
+    qaJson: { version: 1, turns: [{ q: "问?", a: "**答**" }] },
   }), env);
   assert.equal(res.status, 200);
-  const stored = JSON.parse(puts[0].value);
-  assert.equal(stored.meta.author, "a");
-  assert.deepEqual(stored.summaryJson.formats, { s: "rich_text" });
+  assert.equal(puts.length, 1);
+
+  const put = puts[0];
+  assert.equal(put.opts.httpMetadata.contentType, "text/html; charset=utf-8");
+  assert.equal(put.opts.customMetadata.wrapped, "1");
+  assert.equal(put.opts.customMetadata.title, "测试页");
+  assert.equal(put.opts.customMetadata.sourceUrl, "https://e.com/page");
+  assert.ok(put.opts.customMetadata.createdAt, "保留 createdAt");
+
+  const storedHtml = put.value;
+  assert.equal(typeof storedHtml, "string");
+  assert.ok(storedHtml.includes("<!DOCTYPE html>"), "写入时已包装为完整 HTML");
+  assert.ok(storedHtml.includes("<p>正文</p>"), "正文保留");
+  assert.ok(!storedHtml.includes("evil()"), "写入时已剥离 <script>");
+  assert.ok(!storedHtml.includes("onerror=\"xss()\""), "写入时已剥离 onerror");
+  assert.ok(storedHtml.includes("a") && storedHtml.includes("d"), "meta 已烘进 HTML");
+  assert.ok(storedHtml.includes('id="web-share-fields"') && storedHtml.includes("<strong>重点</strong>"), "摘要已烘进 HTML");
+  assert.ok(storedHtml.includes('id="web-share-qa"') && storedHtml.includes("Q：问?") && storedHtml.includes("<strong>答</strong>"), "问答已烘进 HTML");
+
+  // 读路径应直接走 wrapped="1" 流式分支，不调 text()/json()
+  let textOrJsonCalled = false;
+  const r2Obj = {
+    body: new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode(storedHtml)); c.close(); } }),
+    customMetadata: put.opts.customMetadata,
+    text: async () => { textOrJsonCalled = true; return storedHtml; },
+    json: async () => { textOrJsonCalled = true; return JSON.parse(storedHtml); }
+  };
+  const viewRes = await handleView(put.key, { SHARE_BUCKET: { get: async () => r2Obj } }, {});
+  assert.equal(viewRes.status, 200);
+  assert.equal(textOrJsonCalled, false, "读取 wrapped=1 对象不得缓冲调用 text()/json()");
+  assert.equal(await viewRes.text(), storedHtml, "流式返回内容与 R2 写入成品逐字一致");
+});
+
+test("handleShare: 多用户模式写入成品 HTML 到 R2 且 D1 仍落 summary/summary_json/meta/r2_key", async () => {
+  const { env, puts, runs } = makeMultiUserEnv();
+  const summaryJson = { fields: { s: "摘要预览" }, formats: { s: "text" }, labels: { s: "摘要" } };
+  const res = await handleShare({
+    json: async () => ({
+      html: "<p>hello</p>",
+      title: "my-title",
+      url: "https://e.com/u",
+      meta: { author: "alice", hacker: "drop" },
+      summaryJson
+    }),
+    url: "https://share.example.com/",
+    headers: { get: (name) => name === "Authorization" ? "Bearer tok" : null }
+  }, env);
+  assert.equal(res.status, 200);
+  assert.equal(puts.length, 1);
+  assert.equal(puts[0].opts.customMetadata.wrapped, "1");
+  assert.equal(puts[0].opts.httpMetadata.contentType, "text/html; charset=utf-8");
+  assert.equal(runs.length, 1);
+  const { args } = runs[0];
+  assert.equal(args[0], puts[0].key);
+  assert.equal(args[1], 1);
+  assert.equal(args[2], "my-title");
+  assert.equal(args[3], "https://e.com/u");
+  assert.equal(args[5], "摘要预览");
+  assert.equal(args[6], JSON.stringify(summaryJson));
+  assert.equal(args[7], JSON.stringify({ author: "alice" }));
+  assert.equal(args[8], puts[0].key);
+});
+
+test("handleUpload: 非 wrapped HTML → 写入时消毒并包装，R2 存成品 HTML（wrapped=1）且读路径流式直出", async () => {
+  const { env, puts } = makeEnv();
+  const rawHtml = '<html><head><title>上传标题</title></head><body><script>bad()</script><a href="javascript:alert(1)">点</a><p>上传正文</p></body></html>';
+  const file = {
+    type: "text/html",
+    name: "upload.html",
+    size: new TextEncoder().encode(rawHtml).byteLength,
+    text: async () => rawHtml
+  };
+  const res = await handleUpload(makeUploadRequest({ file }), env);
+  assert.equal(res.status, 200);
+  assert.equal(puts.length, 1);
+
+  const put = puts[0];
+  assert.equal(put.opts.httpMetadata.contentType, "text/html; charset=utf-8");
+  assert.equal(put.opts.customMetadata.wrapped, "1");
+  assert.equal(put.opts.customMetadata.title, "上传标题");
+  assert.equal(put.opts.customMetadata.originalName, "upload.html");
+  assert.ok(put.opts.customMetadata.createdAt, "保留 createdAt");
+
+  const storedHtml = put.value;
+  assert.ok(storedHtml.includes("web-share-info-bar"), "写入时已注入信息栏");
+  assert.ok(storedHtml.includes("上传标题"), "标题已烘进信息栏");
+  assert.ok(storedHtml.includes("<p>上传正文</p>"), "正文保留");
+  assert.ok(!storedHtml.includes("bad()"), "写入时已剥离 <script>");
+  assert.ok(!/href="javascript:/i.test(storedHtml), "写入时已中性化 javascript: URL");
+
+  let textCalled = false;
+  const r2Obj = {
+    body: new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode(storedHtml)); c.close(); } }),
+    customMetadata: put.opts.customMetadata,
+    text: async () => { textCalled = true; return storedHtml; }
+  };
+  const viewRes = await handleView(put.key, { SHARE_BUCKET: { get: async () => r2Obj } }, {});
+  assert.equal(viewRes.status, 200);
+  assert.equal(textCalled, false, "非 wrapped 上传的成品读路径走流式直出");
+  assert.equal(await viewRes.text(), storedHtml);
+});
+
+test("handleUpload: 非 wrapped 多用户模式 → 写入消毒成品 HTML 且 D1 落 summary/summary_json/meta/r2_key", async () => {
+  const { env, puts, runs } = makeMultiUserEnv();
+  const rawHtml = "<p>多用户上传</p><script>evil()</script>";
+  const summaryJson = { fields: { s: "**要点**" }, formats: { s: "rich_text" }, labels: { s: "摘要" } };
+  const file = {
+    type: "text/html",
+    name: "doc.html",
+    size: new TextEncoder().encode(rawHtml).byteLength,
+    text: async () => rawHtml
+  };
+  const res = await handleUpload(makeUploadRequest({
+    file,
+    title: "覆盖标题",
+    url: "https://e.com/doc",
+    meta: JSON.stringify({ author: "bob", bad: "ignore" }),
+    summaryJson: JSON.stringify(summaryJson),
+    qaJson: JSON.stringify({ version: 1, turns: [{ q: "Q", a: "A" }] })
+  }, { headers: { get: (name) => name === "Authorization" ? "Bearer tok" : null } }), env);
+  assert.equal(res.status, 200);
+  assert.equal(puts.length, 1);
+  assert.equal(puts[0].opts.customMetadata.wrapped, "1");
+  assert.equal(puts[0].opts.httpMetadata.contentType, "text/html; charset=utf-8");
+  assert.ok(!puts[0].value.includes("evil()"), "脚本已剥离");
+  assert.ok(puts[0].value.includes("<strong>要点</strong>"), "摘要已烘进 HTML");
+  assert.ok(puts[0].value.includes('id="web-share-qa"'), "问答已烘进 HTML");
+  assert.equal(runs.length, 1);
+  const { args } = runs[0];
+  assert.equal(args[0], puts[0].key);
+  assert.equal(args[2], "覆盖标题");
+  assert.equal(args[3], "https://e.com/doc");
+  assert.equal(args[5], "**要点**");
+  assert.equal(args[6], JSON.stringify(summaryJson));
+  assert.equal(args[7], JSON.stringify({ author: "bob" }));
+  assert.equal(args[8], puts[0].key);
 });
 
 test("handleView: customMetadata.wrapped=1 → 原样返回原始 HTML（不做信息栏包装）", async () => {
@@ -239,18 +400,38 @@ test("handleView: customMetadata.wrapped=1 → 原样返回原始 HTML（不做�
   assert.ok(!text.includes("web-share-info-bar"), "不注入信息栏（扩展已烘进外壳）");
 });
 
-test("handleView: 非 wrapped 对象 → 仍走 JSON+现包路径（向后兼容）", async () => {
-  // 用完整 HTML 文档：wrapHtmlContent 的完整文档分支注入 id="web-share-info-bar"
-  //（片段分支只注入 .share-info-bar，不匹配该串）；这是旧对象（保存的完整页）的常态。
-  const oldHtml = "<!DOCTYPE html><html><head><title>t</title></head><body><p>旧</p></body></html>";
-  const object = {
-    body: new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode(JSON.stringify({ html: oldHtml, title: "t" }))); c.close(); } }),
-    customMetadata: { title: "t" },
-    json: async () => ({ html: oldHtml, title: "t", meta: null, summaryJson: null, views: 0 })
-  };
+test("handleView: 历史非 wrapped JSON 对象 → 只读一次 body 仍走消毒+包装路径（向后兼容）", async () => {
+  const oldHtml = '<!DOCTYPE html><html><head><title>t</title></head><body><script>oldEvil()</script><p>旧</p></body></html>';
+  const object = makeR2Object(
+    JSON.stringify({
+      html: oldHtml,
+      title: "旧标题",
+      meta: { author: "老作者" },
+      summaryJson: { fields: { s: "**旧摘要**" }, formats: { s: "rich_text" }, labels: { s: "摘要" } },
+      views: 0
+    }),
+    { title: "旧标题" }
+  );
   const env = { SHARE_BUCKET: { get: async () => object } };
   const res = await handleView("abc1234567", env, {});
+  assert.equal(res.status, 200);
   const text = await res.text();
   assert.ok(text.includes("<p>旧</p>"), "内容仍在");
+  assert.ok(!text.includes("oldEvil()"), "历史对象读取时仍做消毒");
   assert.ok(text.includes("web-share-info-bar"), "非 wrapped 仍注入信息栏");
+  assert.ok(text.includes("老作者"), "历史 meta 渲染");
+  assert.ok(text.includes("<strong>旧摘要</strong>"), "历史 summaryJson 渲染");
+});
+
+test("handleView: 历史非 wrapped 裸 HTML 对象（非 JSON）→ 单次 text() 不触发二次消费异常且安全消毒包装", async () => {
+  const rawLegacyHtml = '<html><head><title>Raw</title></head><body><img src="x" onerror="boom()"><script>bad()</script><p>裸HTML</p></body></html>';
+  const object = makeR2Object(rawLegacyHtml, { title: "Raw" });
+  const env = { SHARE_BUCKET: { get: async () => object } };
+  const res = await handleView("abc1234567", env, {});
+  assert.equal(res.status, 200, "非 JSON 历史对象不得因 R2ObjectBody 二次消费报 500");
+  const text = await res.text();
+  assert.ok(text.includes("<p>裸HTML</p>"), "正文保留");
+  assert.ok(text.includes("web-share-info-bar"), "注入信息栏");
+  assert.ok(!text.includes("boom()"), "剥离 onerror");
+  assert.ok(!text.includes("bad()"), "剥离 <script>");
 });

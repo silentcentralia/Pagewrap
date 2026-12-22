@@ -77,39 +77,54 @@ function makeEnv() {
   };
 }
 
-test("handleShare: qaJson 白名单后随 pageData 存 R2（自包含）；非法形态不存", async () => {
+test("handleShare: qaJson 白名单清洗后在写入时渲染进 R2 成品 HTML（wrapped=1）；全无效不渲染问答区", async () => {
   const { env, puts } = makeEnv();
   const res = await handleShare(
-    { json: async () => ({ html: "<p>x</p>", title: "t", qaJson: { version: 1, turns: [{ q: "Q1", a: "A1" }, { q: "bad", a: "" }] } }), url: "https://share.example.com/" },
+    { json: async () => ({ html: "<p>x</p>", title: "t", qaJson: { version: 1, turns: [{ q: "Q1", a: "**A1**" }, { q: "bad", a: "" }] } }), url: "https://share.example.com/" },
     env
   );
   assert.equal(res.status, 200);
-  const stored = JSON.parse(puts[0].value);
-  assert.deepEqual(stored.qaJson, { version: 1, turns: [{ q: "Q1", a: "A1" }] }, "有效轮入库、无效轮被清洗");
+  assert.equal(puts[0].opts.customMetadata.wrapped, "1");
+  assert.equal(puts[0].opts.httpMetadata.contentType, "text/html; charset=utf-8");
+  const storedHtml = puts[0].value;
+  assert.ok(storedHtml.includes('id="web-share-qa"'), "有效轮写入时即渲染进问答区");
+  assert.ok(storedHtml.includes("Q：Q1") && storedHtml.includes("<strong>A1</strong>"), "有效轮渲染正确");
+  assert.ok(!storedHtml.includes("bad"), "无效轮被清洗不渲染");
 
   const { env: env2, puts: puts2 } = makeEnv();
   await handleShare(
     { json: async () => ({ html: "<p>x</p>", qaJson: { turns: [{ q: "x", a: "" }] } }), url: "https://share.example.com/" },
     env2
   );
-  assert.equal(JSON.parse(puts2[0].value).qaJson, null, "全无效 → null 不上传");
+  assert.ok(!puts2[0].value.includes("web-share-qa"), "全无效 → 不渲染问答区");
 });
 
-test("handleView: R2 pageData.qaJson → 分享页渲染只读问答区（旧分享无 qaJson 零回归）", async () => {
-  const object = {
-    customMetadata: {},
-    json: async () => ({ html: "<html><head></head><body><p>正文</p></body></html>", title: "t", url: "", qaJson: { version: 1, turns: [{ q: "页面讲了什么", a: "讲了 **要点**" }] } }),
+test("handleView: 历史非 wrapped R2 pageData.qaJson → 分享页渲染只读问答区（旧分享无 qaJson 零回归）", async () => {
+  const makeLegacyObj = (payload) => {
+    let used = false;
+    const raw = JSON.stringify(payload);
+    return {
+      customMetadata: {},
+      text: async () => {
+        if (used) throw new TypeError("Body has already been used");
+        used = true;
+        return raw;
+      }
+    };
   };
+  const object = makeLegacyObj({
+    html: "<html><head></head><body><p>正文</p></body></html>",
+    title: "t",
+    url: "",
+    qaJson: { version: 1, turns: [{ q: "页面讲了什么", a: "讲了 **要点**" }] }
+  });
   const res = await handleView("abc1234567", { SHARE_BUCKET: { get: async () => object } }, {});
   const html = await res.text();
   assert.ok(html.includes("web-share-qa"), "问答区渲染");
   assert.ok(html.includes("页面讲了什么"), "问题渲染");
   assert.ok(html.includes("<strong>要点</strong>"), "回答 Markdown 渲染");
 
-  const legacy = {
-    customMetadata: {},
-    json: async () => ({ html: "<html><head></head><body><p>旧分享</p></body></html>", title: "t" }),
-  };
+  const legacy = makeLegacyObj({ html: "<html><head></head><body><p>旧分享</p></body></html>", title: "t" });
   const res2 = await handleView("abc1234567", { SHARE_BUCKET: { get: async () => legacy } }, {});
   const html2 = await res2.text();
   assert.ok(!html2.includes("web-share-qa"), "旧分享无 qaJson 不渲染问答区（零回归）");

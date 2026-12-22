@@ -48,6 +48,13 @@ function safeParseMeta(s) {
   const v = safeParseJson(s);
   return v && typeof v === "object" && !Array.isArray(v) ? sanitizeMeta(v) : {};
 }
+function renderSummaryBlock(summary) {
+  return summary && typeof summary === "object" && "fields" in summary
+    ? renderFieldsSection(summary)
+    : tlDrBlock(summary && typeof summary === "object"
+      ? { summary: summary.summary, keypoints: summary.keypoints, tags: summary.tags, outline: summary.outline }
+      : summary);
+}
 
 // 网页问答（F37）白名单清洗：只收 {version, turns:[{q,a}]}，逐项截断 + 轮次上限防滥用
 // （/api/share 是任意登录用户可写面，超长 q/a 会直接撑爆分享页与 R2 对象）。
@@ -88,9 +95,11 @@ export async function handleShare(request, env) {
       return jsonResponse({ error: "Content too large (max 5MB)" }, 400);
     }
 
-    // 解析可选摘要与元数据：summaryJson 整对象存 summary_json（R2 自包含），summary 列存 fields 首个值预览（剪辑库），meta 列存白名单后的 JSON
+    // 解析可选摘要与元数据：summaryJson 整对象存 D1 summary_json，summary 列存 fields 首个值预览（剪辑库），meta 列存白名单后的 JSON
     const meta = sanitizeMeta(data.meta);
-    const summaryJson = data.summaryJson && typeof data.summaryJson === "object" ? data.summaryJson : null;
+    const summaryJson = data.summaryJson && typeof data.summaryJson === "object" && !Array.isArray(data.summaryJson)
+      ? data.summaryJson
+      : null;
     let summaryText = null, summaryJsonStr = null, metaStr = null;
     if (summaryJson) {
       summaryJsonStr = JSON.stringify(summaryJson);
@@ -101,29 +110,40 @@ export async function handleShare(request, env) {
 
     // 生成唯一短ID（12字符，碰撞概率极低）
     const shortId = generateUniqueId();
+    const title = typeof data.title === "string" && data.title ? data.title : "Shared Page";
+    const sourceUrl = typeof data.url === "string" ? data.url : "";
+    const createdAt = new Date().toISOString();
+    const qaJson = sanitizeQa(data.qaJson); // 网页问答（F37）：勾选轮次白名单清洗后在写入时渲染进最终 HTML
 
-    // 构建存储对象（R2 自包含：meta + summaryJson + qaJson 随 HTML 一起存）
-    const pageData = {
-      html: data.html,
-      title: data.title || "Shared Page",
-      url: data.url || "",
-      meta,
-      summaryJson,
-      qaJson: sanitizeQa(data.qaJson), // 网页问答（F37）：勾选轮次随分享存 R2（不建 D1 列——新字段无旧分享回退需求）
-      bilingual: data.bilingual || [], // 双语对照内容
-      createdAt: new Date().toISOString(),
-      views: 0
-    };
+    // 写入时一次性完成可执行面消毒（wrapHtmlContent 入口调 neutralizeExecutableSurface）、摘要/问答渲染与外壳包装；
+    // 存入 R2 并标记 wrapped="1"，读路径 GET /{shortId} 直接流式返回 object.body（零读取期缓冲/CPU 开销）。
+    const summaryBlock = renderSummaryBlock(summaryJson);
+    const qaBlock = renderQaSection(qaJson);
+    const wrappedHtml = wrapHtmlContent(
+      data.html,
+      {
+        title,
+        url: sourceUrl,
+        bilingual: data.bilingual || [],
+        views: 0,
+        meta,
+        summaryJson
+      },
+      shortId,
+      summaryBlock,
+      qaBlock
+    );
 
     // 存储到 R2
-    await env.SHARE_BUCKET.put(shortId, JSON.stringify(pageData), {
+    await env.SHARE_BUCKET.put(shortId, wrappedHtml, {
       httpMetadata: {
-        contentType: "application/json"
+        contentType: "text/html; charset=utf-8"
       },
       customMetadata: {
-        title: pageData.title.substring(0, 100),
-        createdAt: pageData.createdAt,
-        sourceUrl: pageData.url.substring(0, 200)
+        title: title.substring(0, 100),
+        wrapped: "1",
+        createdAt,
+        sourceUrl: sourceUrl.substring(0, 200)
       }
     });
 
@@ -131,7 +151,7 @@ export async function handleShare(request, env) {
     if (isMultiUserEnabled(env)) {
       await env.DB.prepare(
         "INSERT INTO shares (short_id, user_id, title, url, created_at, summary, summary_json, meta, r2_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
-      ).bind(shortId, userId, pageData.title, pageData.url, pageData.createdAt, summaryText, summaryJsonStr, metaStr, shortId).run();
+      ).bind(shortId, userId, title, sourceUrl, createdAt, summaryText, summaryJsonStr, metaStr, shortId).run();
     }
 
     // 构建分享链接（内容域隔离 F43：配置 CONTENT_HOST 时指向内容域）
@@ -201,27 +221,55 @@ export async function handleUpload(request, env) {
           shortId).run();
       }
     } else {
-      // 非 wrapped：维持现状（读文本 → 提取标题 → JSON 包装存 R2）。
-      // 该路径会把整个 HTML 读进 JS 字符串并 JSON.stringify——free 套餐 10ms CPU 墙，
-      // 故 gate 回 5MB（与 /api/share JSON 路径一致），大文件必须走 wrapped 流式。
+      // 非 wrapped：写入时一次性完成消毒（wrapHtmlContent 入口调 neutralizeExecutableSurface）、
+      // 摘要/问答渲染与外壳包装，存 R2 并标 wrapped="1"；读路径 GET /{shortId} 直接流式直出。
+      // 该路径仍需把 HTML 读进 JS 字符串并执行消毒/包装——free 套餐 10ms CPU 墙，
+      // 故 gate 保持 5MB（与 /api/share JSON 路径一致），大文件必须走 wrapped 流式。
       if (file.size > MAX_JSON_HTML_BYTES) {
         return jsonResponse({ error: `File too large (max ${Math.round(MAX_JSON_HTML_BYTES / 1048576)}MB)` }, 400);
       }
       const htmlContent = await file.text();
       const titleMatch = htmlContent.match(/<title[^>]*>([^<]*)<\/title>/i);
-      const title = titleMatch ? titleMatch[1] : file.name;
-      const pageData = {
-        html: htmlContent, title, meta: {}, summaryJson: null,
-        createdAt, views: 0
-      };
-      await env.SHARE_BUCKET.put(shortId, JSON.stringify(pageData), {
-        httpMetadata: { contentType: "application/json" },
-        customMetadata: { title: title.substring(0, 100), createdAt, originalName: file.name }
+      const rawTitle = formData.get("title");
+      const title = (typeof rawTitle === "string" && rawTitle) ? rawTitle : (titleMatch ? titleMatch[1] : (file.name || "Shared Page"));
+      const rawUrl = formData.get("url");
+      const sourceUrl = typeof rawUrl === "string" ? rawUrl : "";
+      const meta = safeParseMeta(formData.get("meta"));
+      const rawSummary = safeParseJson(formData.get("summaryJson"));
+      const summaryJson = rawSummary && typeof rawSummary === "object" && !Array.isArray(rawSummary) ? rawSummary : null;
+      const qaJson = sanitizeQa(safeParseJson(formData.get("qaJson")));
+      const summaryBlock = renderSummaryBlock(summaryJson);
+      const qaBlock = renderQaSection(qaJson);
+      const wrappedHtml = wrapHtmlContent(
+        htmlContent,
+        { title, url: sourceUrl, meta, summaryJson, views: 0 },
+        shortId,
+        summaryBlock,
+        qaBlock
+      );
+      await env.SHARE_BUCKET.put(shortId, wrappedHtml, {
+        httpMetadata: { contentType: "text/html; charset=utf-8" },
+        customMetadata: {
+          title: title.substring(0, 100),
+          wrapped: "1",
+          createdAt,
+          sourceUrl: sourceUrl.substring(0, 200),
+          originalName: file.name || ""
+        }
       });
       if (isMultiUserEnabled(env)) {
+        const first = summaryJson?.fields ? Object.values(summaryJson.fields)[0] : undefined;
+        const summaryText = first != null
+          ? (typeof first === "string" ? first : JSON.stringify(first)).slice(0, 200)
+          : null;
         await env.DB.prepare(
-          "INSERT INTO shares (short_id, user_id, title, url, created_at, r2_key) VALUES (?, ?, ?, ?, ?, ?)"
-        ).bind(shortId, userId, title, "", createdAt, shortId).run();
+          "INSERT INTO shares (short_id, user_id, title, url, created_at, summary, summary_json, meta, r2_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        ).bind(
+          shortId, userId, title, sourceUrl, createdAt, summaryText,
+          summaryJson ? JSON.stringify(summaryJson) : null,
+          Object.keys(meta).length ? JSON.stringify(meta) : null,
+          shortId
+        ).run();
       }
     }
 
@@ -292,7 +340,8 @@ export async function handleView(shortId, env, request) {
       });
     }
 
-    // wrapped（扩展 full 模式成品）：原样流式返回，零字符串处理（免费版 CPU）
+    // wrapped（扩展 full 模式成品，以及写入时已完成消毒与包装的 /api/share 与非 wrapped /api/upload）：
+    // 原样流式返回，零字符串处理（免费版 CPU）
     if (object.customMetadata && object.customMetadata.wrapped === "1") {
       return new Response(object.body, {
         status: 200,
@@ -304,26 +353,32 @@ export async function handleView(shortId, env, request) {
       });
     }
 
-    // 解析存储数据
+    // 兼容历史非 wrapped 对象（旧 JSON 封装或裸 HTML）：只消费一次 object.text()，
+    // 避免 R2ObjectBody 先调 object.json() 失败后再调 object.text() 触发二次消费异常。
+    const rawText = await object.text();
     let htmlContent;
     let pageInfo = {};
     let parsedQaJson = null; // R2 自包含问答（F37），供 renderQaSection 只读渲染
 
     try {
-      const parsed = await object.json();
-      htmlContent = parsed.html;
-      parsedQaJson = parsed.qaJson || null;
-      pageInfo = {
-        title: parsed.title,
-        url: parsed.url || "",
-        bilingual: parsed.bilingual,
-        views: parsed.views,
-        meta: parsed.meta || null,
-        summaryJson: parsed.summaryJson || null
-      };
+      const parsed = JSON.parse(rawText);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && typeof parsed.html === "string") {
+        htmlContent = parsed.html;
+        parsedQaJson = parsed.qaJson || null;
+        pageInfo = {
+          title: parsed.title,
+          url: parsed.url || "",
+          bilingual: parsed.bilingual,
+          views: parsed.views,
+          meta: parsed.meta || null,
+          summaryJson: parsed.summaryJson || null
+        };
+      } else {
+        htmlContent = rawText;
+      }
     } catch {
-      // 如果不是JSON，直接作为HTML返回
-      htmlContent = await object.text();
+      // 如果不是JSON，直接作为原始 HTML 走消毒与包装
+      htmlContent = rawText;
     }
 
     // 摘要解析：优先用 R2 自包含的 summaryJson；R2 无且多用户模式时回退读 D1 summary_json（旧分享兼容）
@@ -334,11 +389,9 @@ export async function handleView(shortId, env, request) {
     }
 
     // 渲染摘要块：{fields,formats,labels} 新形态走 renderFieldsSection，旧版四字段对象走 tlDrBlock
-    const summaryBlock = summary && typeof summary === "object" && "fields" in summary
-      ? renderFieldsSection(summary)
-      : tlDrBlock(summary && typeof summary === "object" ? { summary: summary.summary, keypoints: summary.keypoints, tags: summary.tags, outline: summary.outline } : summary);
+    const summaryBlock = renderSummaryBlock(summary);
 
-    // 问答块（F37）：R2 自包含 qaJson 只读渲染（wrapped 通道已在扩展侧烘进 HTML，不至此分支）
+    // 问答块（F37）：R2 自包含 qaJson 只读渲染（wrapped 通道已在写入端烘进 HTML，不至此分支）
     const qaBlock = renderQaSection(parsedQaJson);
 
     const wrappedHtml = wrapHtmlContent(htmlContent, pageInfo, shortId, summaryBlock, qaBlock);
