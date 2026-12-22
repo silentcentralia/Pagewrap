@@ -3,18 +3,16 @@
  */
 
 import { jsonResponse, corsHeaders, contentOrigin, generateUniqueId } from "./util.js";
-import { isMultiUserEnabled, requireUser } from "./auth.js";
+import { requireWriteAccess } from "./auth.js";
 
 /**
  * Handle asset upload (images) - receives FormData with file
  */
 export async function handleUploadAsset(request, env) {
   try {
-    // 认证门控：多用户模式要求 approved user；开放模式放行（保持 clipper 兼容）
-    if (isMultiUserEnabled(env)) {
-      const gate = await requireUser(request, env);
-      if (!gate.ok) return gate.response;
-    }
+    // 认证门控：多用户模式要求 approved user；开放模式须显式 ALLOW_OPEN_MODE=true，否则 fail-closed 503
+    const gate = await requireWriteAccess(request, env);
+    if (!gate.ok) return gate.response;
 
     const formData = await request.formData();
     const file = formData.get("file");

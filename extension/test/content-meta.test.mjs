@@ -355,6 +355,53 @@ test("captureMainContent: data-component=Panel/Container/ProgrammaticCTA 与 dat
   assert.ok(data.html.includes("Learn about Index Funds"), "cta promo 块保留");
 });
 
+test("fetchAssetToDataUrl: 拒绝内网/本机/非 https 地址且强制 redirect:error（SSRF 防护）", async () => {
+  const win = makeWindow(``);
+  let fetchCalled = false;
+  let bgCalled = false;
+  win.fetch = async () => { fetchCalled = true; return { ok: true, blob: async () => new win.Blob(["x"]) }; };
+  win.chrome.runtime.sendMessage = async () => { bgCalled = true; return { success: true, dataUrl: "data:text/plain;base64,QQ==" }; };
+
+  for (const bad of [
+    "http://127.0.0.1:11434/api/tags",
+    "http://localhost:3000/secret",
+    "https://localhost/secret",
+    "https://localhost./secret",
+    "https://10.0.0.1/internal.png",
+    "https://192.168.1.1/admin.png",
+    "https://169.254.169.254/latest/meta-data/",
+    "https://[::1]/x.png",
+    "https://127.0.0.1.nip.io/x.png",
+    "https://intranet/logo.png",
+    "http://cdn.example.com/a.png",
+  ]) {
+    assert.equal(await win.fetchAssetToDataUrl(bad), null, `${bad} 应被内容脚本直接拦截`);
+  }
+  assert.equal(fetchCalled, false, "危险地址不得发起直连 fetch");
+  assert.equal(bgCalled, false, "危险地址不得转发给 background");
+
+  // 合法公网 https 请求必须显式 redirect:'error'
+  const seenOpts = [];
+  win.fetch = async (url, init) => {
+    seenOpts.push(init);
+    return { ok: true, blob: async () => new win.Blob(["x"], { type: "image/png" }) };
+  };
+  await win.fetchAssetToDataUrl("https://cdn.example.com/ok.png");
+  assert.equal(seenOpts[0].redirect, "error", "直连 fetch 必须禁止重定向");
+});
+
+test("inlineStylesheets: 跳过内网/非 https 外部样式表且强制 redirect:error", async () => {
+  const win = makeWindow(`<link rel="stylesheet" href="http://127.0.0.1:11434/api/tags"><link rel="stylesheet" href="https://192.168.1.1/a.css"><link rel="stylesheet" href="https://example.com/ok.css">`);
+  const fetched = [];
+  win.fetch = async (url, init) => {
+    fetched.push({ url, redirect: init && init.redirect });
+    return { ok: true, text: async () => "body{color:red}" };
+  };
+  const doc = win.document;
+  await win.inlineStylesheets(doc, "https://example.com/", win.createBudget(""));
+  assert.deepEqual(fetched, [{ url: "https://example.com/ok.css", redirect: "error" }], "仅抓取安全公网 https 样式表且禁止重定向");
+});
+
 test("fetchAssetToDataUrl: 成功返回 data URL；CORS 失败带页面 referer 重试；全败走 background 后 null", async () => {
   const win = makeWindow(``);
   const calls = [];

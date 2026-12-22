@@ -2,7 +2,7 @@
 // 用法: node test/integration.mjs   （需双实例 wrangler dev 在跑）
 // 启动（wrangler v4+ 需给开放模式实例独立 --persist-to，否则共享本地 D1 报 SQLITE_BUSY）：
 //   终端1: cd worker && wrangler dev --port 8789
-//   终端2: cd worker && wrangler dev --port 8790 --var ADMIN_USERNAME:"" --persist-to .wrangler/state-open
+//   终端2: cd worker && wrangler dev --port 8790 --var ADMIN_USERNAME:"" --var ALLOW_OPEN_MODE:true --persist-to .wrangler/state-open
 //   运行:  WORKER_URL=http://localhost:8789 OPEN_URL=http://localhost:8790 node test/integration.mjs
 import { execSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -340,8 +340,8 @@ async function main() {
   const thrLocked = await api("/api/login", { method: "POST", body: { username: thrName, password: "correct-pass" } });
   assert(thrLocked.status === 429, "5 次失败后锁定（正确密码也 429）");
 
-  const thrRow = queryD1(`SELECT count FROM login_attempts WHERE key = 'user:${thrName}'`);
-  assert(thrRow && thrRow.count === 5, "D1 落 user 维度失败计数=5");
+  const thrRow = queryD1(`SELECT count FROM login_attempts WHERE key = 'ip_user:local:${thrName}'`);
+  assert(thrRow && thrRow.count === 5, "D1 落 ip_user 维度失败计数=5");
 
   const otherName = "thr2_" + Math.random().toString(36).slice(2, 8);
   const ipLocked = await api("/api/login", { method: "POST", body: { username: otherName, password: "whatever" } });

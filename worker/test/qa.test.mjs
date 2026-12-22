@@ -68,11 +68,11 @@ test("wrapHtmlContent: 两个分支都在摘要区后插入问答区", () => {
   assert.ok(!none.includes("web-share-qa"), "无问答不渲染占位");
 });
 
-// ---- handleShare / handleView 存取链路（开放模式） ----
+// ---- handleShare / handleView 存取链路（显式开放模式） ----
 function makeEnv() {
   const puts = [];
   return {
-    env: { SHARE_BUCKET: { put: async (key, value, opts) => { puts.push({ key, value, opts }); } } },
+    env: { ALLOW_OPEN_MODE: "true", SHARE_BUCKET: { put: async (key, value, opts) => { puts.push({ key, value, opts }); } } },
     puts,
   };
 }

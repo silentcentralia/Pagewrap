@@ -22,7 +22,8 @@ binding = "SHARE_BUCKET"
 bucket_name = "web-share-storage"
 
 # 多用户模式：admin 用户名（密码用 wrangler secret put ADMIN_PASSWORD 或 worker/.dev.vars 配置）
-# 不配 ADMIN_PASSWORD 即为开放模式（无需登录）
+# 默认 fail-closed：未配齐 DB / ADMIN_USERNAME / ADMIN_PASSWORD 时写接口返回 503；
+# 仅当明确需要无登录开放模式时，才显式配置 ALLOW_OPEN_MODE = "true"
 [vars]
 ADMIN_USERNAME = "admin"
 # 分享内容域（F43）：用户上传/抓取的 HTML 走这个域，与账户界面（account.example.com）不同源。

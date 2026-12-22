@@ -15,7 +15,7 @@ import {
   renderQaSection,
   tlDrBlock
 } from "./util.js";
-import { isMultiUserEnabled, requireUser } from "./auth.js";
+import { isMultiUserEnabled, requireUser, requireWriteAccess } from "./auth.js";
 
 // JSON 路径（/api/share）保持 5MB——JSON.parse 大 body 逼近免费套餐 10ms CPU 墙
 const MAX_JSON_HTML_BYTES = 5 * 1024 * 1024;
@@ -72,13 +72,10 @@ export function sanitizeQa(v) {
  */
 export async function handleShare(request, env) {
   try {
-    // 认证门控：多用户模式要求 approved user；开放模式放行且 userId 为 null
-    let userId = null;
-    if (isMultiUserEnabled(env)) {
-      const gate = await requireUser(request, env);
-      if (!gate.ok) return gate.response;
-      userId = gate.user.id;
-    }
+    // 认证门控：多用户模式要求 approved user；开放模式须显式 ALLOW_OPEN_MODE=true，否则 fail-closed 503
+    const gate = await requireWriteAccess(request, env);
+    if (!gate.ok) return gate.response;
+    const userId = gate.userId;
 
     const data = await request.json();
 
@@ -158,13 +155,10 @@ export async function handleShare(request, env) {
  */
 export async function handleUpload(request, env) {
   try {
-    // 认证门控：多用户模式要求 approved user；开放模式放行且 userId 为 null
-    let userId = null;
-    if (isMultiUserEnabled(env)) {
-      const gate = await requireUser(request, env);
-      if (!gate.ok) return gate.response;
-      userId = gate.user.id;
-    }
+    // 认证门控：多用户模式要求 approved user；开放模式须显式 ALLOW_OPEN_MODE=true，否则 fail-closed 503
+    const gate = await requireWriteAccess(request, env);
+    if (!gate.ok) return gate.response;
+    const userId = gate.userId;
 
     const formData = await request.formData();
     const file = formData.get("file");

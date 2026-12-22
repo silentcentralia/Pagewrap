@@ -2,14 +2,48 @@ import { jsonResponse } from "./util.js";
 
 /** 多用户模式判定：D1 binding 与 admin 凭据三者齐备才启用 */
 export function isMultiUserEnabled(env) {
-  return Boolean(env.DB && env.ADMIN_USERNAME && env.ADMIN_PASSWORD);
+  return Boolean(env && env.DB && env.ADMIN_USERNAME && env.ADMIN_PASSWORD);
+}
+
+/** 开放模式（无登录）必须显式声明 ALLOW_OPEN_MODE=true|1，默认 fail-closed 防止漏配 ADMIN_PASSWORD 敞开大门 */
+export function isOpenModeAllowed(env) {
+  const flag = String((env && env.ALLOW_OPEN_MODE) || "").trim().toLowerCase();
+  return flag === "true" || flag === "1";
+}
+
+/**
+ * 写接口统一鉴权门控（/api/share、/api/upload、/api/upload-asset）：
+ * - 多用户模式齐备 → 强制 requireUser
+ * - 显式 ALLOW_OPEN_MODE=true → 放行且 userId=null
+ * - 其余（例如漏配 ADMIN_PASSWORD 或 DB）→ fail-closed 返回 503 拒绝写入
+ */
+export async function requireWriteAccess(request, env) {
+  if (isMultiUserEnabled(env)) {
+    const gate = await requireUser(request, env);
+    if (!gate.ok) return gate;
+    return { ok: true, userId: gate.user.id };
+  }
+  if (isOpenModeAllowed(env)) {
+    return { ok: true, userId: null };
+  }
+  return {
+    ok: false,
+    response: jsonResponse(
+      { error: "服务认证未配置完成，已拒绝写入（请配置 DB/ADMIN_USERNAME/ADMIN_PASSWORD，或显式设置 ALLOW_OPEN_MODE=true）" },
+      503
+    )
+  };
 }
 
 const PBKDF2_ITERATIONS = 100000;
+const MAX_PASSWORD_LENGTH = 128;
 
 // 登录防爆破：默认 15 分钟窗口内同一维度最多 5 次失败（env 可覆盖）
 export const LOGIN_MAX_ATTEMPTS = 5;
 export const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+// 注册防刷：默认 1 小时内同一 IP 最多 5 次注册尝试（env 可覆盖）
+export const REGISTER_MAX_ATTEMPTS = 5;
+export const REGISTER_WINDOW_MS = 60 * 60 * 1000;
 
 /**
  * 纯函数：判断一条失败计数记录是否命中锁定。
@@ -40,6 +74,13 @@ function getLoginThrottle(env) {
   return {
     maxAttempts: Number(env.MAX_LOGIN_ATTEMPTS) || LOGIN_MAX_ATTEMPTS,
     windowMs: Number(env.LOGIN_WINDOW_MS) || LOGIN_WINDOW_MS,
+  };
+}
+
+function getRegisterThrottle(env) {
+  return {
+    maxAttempts: Number(env.MAX_REGISTER_ATTEMPTS) || REGISTER_MAX_ATTEMPTS,
+    windowMs: Number(env.REGISTER_WINDOW_MS) || REGISTER_WINDOW_MS,
   };
 }
 
@@ -93,13 +134,22 @@ export async function hashPassword(password) {
   return `${toHex(salt)}:${toHex(new Uint8Array(bits))}`;
 }
 
+function timingSafeEqualBytes(a, b) {
+  if (!(a instanceof Uint8Array) || !(b instanceof Uint8Array) || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+
 export async function verifyPassword(password, stored) {
+  if (typeof password !== "string" || password.length > MAX_PASSWORD_LENGTH) return false;
   const parts = (stored || "").split(":");
   if (parts.length !== 2 || !parts[0] || !parts[1]) return false;
   const salt = fromHex(parts[0]);
-  if (!salt) return false;
+  const expected = fromHex(parts[1]);
+  if (!salt || !expected) return false;
   const bits = await pbkdf2(password, salt);
-  return toHex(new Uint8Array(bits)) === parts[1];
+  return timingSafeEqualBytes(new Uint8Array(bits), expected);
 }
 
 /** admin 播种：多用户模式下若 D1 无 admin 则用 env 凭据创建 */
@@ -151,11 +201,18 @@ export async function requireAdmin(request, env) {
 
 export async function handleRegister(request, env) {
   if (!isMultiUserEnabled(env)) return jsonResponse({ error: "多用户模式未启用" }, 503);
+  const regThrottle = getRegisterThrottle(env);
+  const regIpKey = attemptKey("reg", clientIp(request));
+  if (await checkThrottled(env, regIpKey, regThrottle)) {
+    return jsonResponse({ error: "注册请求过于频繁，请稍后再试" }, 429);
+  }
   let data;
   try { data = await request.json(); } catch { return jsonResponse({ error: "Invalid JSON" }, 400); }
   const { username, password } = data || {};
   if (!isValidUsername(username)) return jsonResponse({ error: "用户名需为 3-32 位字母、数字、下划线或连字符" }, 400);
   if (typeof password !== "string" || password.length < 6) return jsonResponse({ error: "密码至少 6 位" }, 400);
+  if (password.length > MAX_PASSWORD_LENGTH) return jsonResponse({ error: `密码最多 ${MAX_PASSWORD_LENGTH} 位` }, 400);
+  await recordFailedAttempt(env, regIpKey, regThrottle);
   const existing = await env.DB.prepare("SELECT id FROM users WHERE username = ?").bind(username).first();
   if (existing) return jsonResponse({ error: "用户名已被注册" }, 409);
   const hash = await hashPassword(password);
@@ -171,25 +228,27 @@ export async function handleLogin(request, env) {
   try { data = await request.json(); } catch { return jsonResponse({ error: "Invalid JSON" }, 400); }
   const { username, password } = data || {};
 
-  // 防爆破：按 user 维度 + ip 维度检查，任一命中锁定直接 429（不执行 PBKDF2，兼省 CPU）
+  // 防爆破：按 ip_user（IP+用户名组合）+ ip 维度检查，任一命中锁定直接 429（不执行 PBKDF2）。
+  // 不再使用全局 user:<username> 锁定，防止未认证攻击者从外部 IP 故意输错密码永久锁死管理员/合法用户（DoS）。
   const throttle = getLoginThrottle(env);
-  const userKey = attemptKey("user", (username || "").toLowerCase());
-  const ipKey = attemptKey("ip", clientIp(request));
-  if ((await checkThrottled(env, userKey, throttle)) || (await checkThrottled(env, ipKey, throttle))) {
+  const ip = clientIp(request);
+  const ipUserKey = attemptKey("ip_user", `${ip}:${String(username || "").toLowerCase()}`);
+  const ipKey = attemptKey("ip", ip);
+  if ((await checkThrottled(env, ipUserKey, throttle)) || (await checkThrottled(env, ipKey, throttle))) {
     return jsonResponse({ error: "尝试次数过多，请稍后再试" }, 429);
   }
 
   const user = await env.DB.prepare("SELECT * FROM users WHERE username = ?").bind(username || "").first();
-  if (!user || !(await verifyPassword(password || "", user.password_hash))) {
-    await recordFailedAttempt(env, userKey, throttle);
+  if (!user || !(await verifyPassword(typeof password === "string" ? password : "", user.password_hash))) {
+    await recordFailedAttempt(env, ipUserKey, throttle);
     await recordFailedAttempt(env, ipKey, throttle);
     return jsonResponse({ error: "用户名或密码错误" }, 401);
   }
   if (user.status === "pending") return jsonResponse({ error: "账号待管理员审批" }, 403);
   if (user.status === "disabled") return jsonResponse({ error: "账号已被禁用" }, 403);
 
-  // 认证成功：清空两个维度的失败计数，避免合法用户被残留计数锁定
-  await clearAttempts(env, userKey);
+  // 认证成功：清空当前 IP 与 IP+用户 两个维度的失败计数
+  await clearAttempts(env, ipUserKey);
   await clearAttempts(env, ipKey);
   const token = await issueSession(env, user.id);
   return jsonResponse({ success: true, token, username: user.username, role: user.role });

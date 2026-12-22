@@ -97,7 +97,7 @@ test("isSafeAssetUrl: IPv6 内网/特殊地址拦、公网放行（F44）", () =
   assert.equal(isSafeAssetUrl('https://[2606:4700::1111]/x'), true, 'Cloudflare 公网 IPv6 放行');
 });
 
-test("isSafeAssetUrl: 内网专用域名后缀与单标签主机名一律拒（F44）", () => {
+test("isSafeAssetUrl: 内网专用域名后缀、尾部点号、DNS 反射域与单标签主机名一律拒（F44）", () => {
   const env = makeEnv({});
   loadBackground(env);
   const { isSafeAssetUrl } = env.window;
@@ -112,6 +112,14 @@ test("isSafeAssetUrl: 内网专用域名后缀与单标签主机名一律拒（F
     'https://printer.lan/x',
     'https://jira.corp/x',
     'https://portal.intranet/x',
+    'https://localhost./x',
+    'https://intra.local./x',
+    'https://127.0.0.1./x',
+    'https://127.0.0.1.nip.io/x',
+    'https://169.254.169.254.sslip.io/x',
+    'https://app.lvh.me/x',
+    'https://app.localtest.me/x',
+    'https://[::127.0.0.1]/x',
   ]) {
     assert.equal(isSafeAssetUrl(u), false, `${u} 应被拦`);
   }
@@ -191,17 +199,63 @@ test("background onMessage: fetchAsset → sendResponse 返回 data URL；非法
   const handler = listeners[0];
   assert.ok(handler, 'background 注册了 onMessage 监听');
 
-  // 合法 URL → 成功
+  // 合法 URL → 成功（携带本扩展 sender.id）
+  const contentSender = { id: 'test-extension-id', tab: { id: 1 } };
   let resp;
-  handler({ action: 'fetchAsset', url: 'https://cdn.example.com/a.png', referer: 'https://page.test/' }, {}, (r) => { resp = r; });
+  handler({ action: 'fetchAsset', url: 'https://cdn.example.com/a.png', referer: 'https://page.test/' }, contentSender, (r) => { resp = r; });
   await new Promise((r) => setTimeout(r, 0));
   assert.equal(resp.success, true, 'fetchAsset 成功');
   assert.match(resp.dataUrl, /^data:image\/png;base64,/, '返回 data URL');
 
   // 私网 URL → success:false（SSRF 防护在 background 兜底）
-  handler({ action: 'fetchAsset', url: 'https://127.0.0.1/admin', referer: 'https://page.test/' }, {}, (r) => { resp = r; });
+  handler({ action: 'fetchAsset', url: 'https://127.0.0.1/admin', referer: 'https://page.test/' }, contentSender, (r) => { resp = r; });
   await new Promise((r) => setTimeout(r, 0));
   assert.equal(resp.success, false, '私网 URL 拒绝');
+
+  // 外部/伪造 sender.id → 拒绝
+  let foreignResp;
+  handler({ action: 'fetchAsset', url: 'https://cdn.example.com/a.png', referer: 'https://page.test/' }, { id: 'evil-ext' }, (r) => { foreignResp = r; });
+  assert.equal(foreignResp.success, false, '非本扩展 sender 拒绝');
+});
+
+test("background onMessage: uploadContent / copyToClipboard 禁止 content script（sender.tab）调用", async () => {
+  const env = makeEnv({});
+  const listeners = [];
+  env.chrome.runtime.onMessage.addListener = (fn) => listeners.push(fn);
+  loadBackground(env);
+  let fetchCalled = false;
+  env.window.fetch = async () => {
+    fetchCalled = true;
+    return { ok: true, json: async () => ({ success: true, shareUrl: 'https://share.example.com/abc' }) };
+  };
+  const handler = listeners[0];
+
+  // content script（带 sender.tab）发 uploadContent → 拒绝，不发起网络请求
+  let csResp;
+  handler({ action: 'uploadContent', data: { html: '<p>x</p>' }, serverUrl: 'https://127.0.0.1:8080' }, { id: 'test-extension-id', tab: { id: 7 } }, (r) => { csResp = r; });
+  assert.equal(csResp.success, false, 'content script 禁止调用 uploadContent');
+  assert.equal(fetchCalled, false, '被拒绝后不得发起 fetch');
+
+  // content script 发 copyToClipboard → 拒绝
+  let clipResp;
+  handler({ action: 'copyToClipboard', text: 'evil' }, { id: 'test-extension-id', tab: { id: 7 } }, (r) => { clipResp = r; });
+  assert.equal(clipResp.success, false, 'content script 禁止调用 copyToClipboard');
+
+  // 扩展特权页（无 sender.tab）发 uploadContent → 放行
+  let extResp;
+  handler({ action: 'uploadContent', data: { html: '<p>x</p>' }, serverUrl: 'https://account.example.com' }, { id: 'test-extension-id' }, (r) => { extResp = r; });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(extResp.success, true, '扩展特权页允许 uploadContent');
+  assert.equal(fetchCalled, true);
+
+  // uploadToServer 拒绝非本机明文 http://
+  await assert.rejects(
+    () => env.window.uploadToServer({ html: '<p>x</p>' }, 'http://10.0.0.1/share', 'T'),
+    /HTTPS/
+  );
+  // 本机开发 http://localhost 放行
+  const localRes = await env.window.uploadToServer({ html: '<p>x</p>' }, 'http://localhost:8787', null);
+  assert.equal(localRes.success, true);
 });
 
 test("Firefox: action.onClicked → sidebarAction.open()（无 default_popup 时点图标切侧栏）", () => {

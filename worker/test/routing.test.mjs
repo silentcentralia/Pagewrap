@@ -248,7 +248,7 @@ test("handleUploadAsset: assetUrl 指向内容域", async () => {
   const form = new FormData();
   form.set("file", new File([new Uint8Array([1, 2, 3])], "x.png", { type: "image/png" }));
   const req = new Request(`https://${APP}/api/upload-asset`, { method: "POST", body: form });
-  const env = { CONTENT_HOST: CONTENT, SHARE_BUCKET: { put: async () => ({}) } };
+  const env = { ALLOW_OPEN_MODE: "true", CONTENT_HOST: CONTENT, SHARE_BUCKET: { put: async () => ({}) } };
   const body = await (await handleUploadAsset(req, env)).json();
   assert.equal(body.success, true);
   assert.match(body.assetUrl, new RegExp(`^https://${CONTENT}/assets/.+\\.png$`));

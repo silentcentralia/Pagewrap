@@ -44,6 +44,55 @@ async function processImages(html) {
 const MAX_EMBED_BUDGET = 48 * 1024 * 1024; // 成品 HTML 预算（< 50MB 上传上限）
 const MAX_ASSET_BYTES = 25 * 1024 * 1024;  // 单张资源上限（源字节），更大跳过保留远程
 
+// ---- SSRF 防护（与 background.js 同源规则）：内容脚本直连资源/样式表前同样拒绝非公网 https 地址 ----
+const CONTENT_BLOCKED_IPV4 = [
+  /^0\./,
+  /^10\./,
+  /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./,
+  /^127\./,
+  /^169\.254\./,
+  /^172\.(1[6-9]|2\d|3[01])\./,
+  /^192\.0\.0\./,
+  /^192\.0\.2\./,
+  /^192\.88\.99\./,
+  /^192\.168\./,
+  /^198\.1[89]\./,
+  /^198\.51\.100\./,
+  /^203\.0\.113\./,
+  /^(22[4-9]|23\d)\./,
+  /^2[45]\d\./,
+];
+const CONTENT_BLOCKED_HOST_SUFFIXES = [
+  '.local', '.localhost', '.internal', '.home.arpa', '.lan', '.corp', '.intranet', '.localdomain',
+  '.nip.io', '.sslip.io', '.xip.io', '.localtest.me', '.lvh.me', '.vcap.me',
+];
+const CONTENT_BLOCKED_EXACT_HOSTS = new Set(['localhost', 'nip.io', 'sslip.io', 'xip.io', 'localtest.me', 'lvh.me', 'vcap.me']);
+
+function isBlockedAssetIpv6(host) {
+  const inner = host.slice(1, -1);
+  if (inner.startsWith('::') || inner.startsWith('64:ff9b:') || inner.startsWith('2002:') || inner.startsWith('100:')) return true;
+  const groups = inner.split(':');
+  const first = parseInt(groups[0] || '0', 16);
+  if ((first & 0xfe00) === 0xfc00) return true;
+  if ((first & 0xffc0) === 0xfe80) return true;
+  if ((first & 0xff00) === 0xff00) return true;
+  if (first === 0x2001 && (groups[1] === 'db8' || groups[1] === '0' || groups[1] === '0000' || groups[1] === '')) return true;
+  return false;
+}
+
+function isSafeAssetUrl(url) {
+  let u;
+  try { u = new URL(url); } catch { return false; }
+  if (u.protocol !== 'https:') return false;
+  const host = u.hostname.toLowerCase().replace(/\.+$/, '');
+  if (!host) return false;
+  if (host.startsWith('[')) return !isBlockedAssetIpv6(host);
+  if (CONTENT_BLOCKED_EXACT_HOSTS.has(host) || CONTENT_BLOCKED_HOST_SUFFIXES.some((s) => host.endsWith(s))) return false;
+  if (CONTENT_BLOCKED_IPV4.some((re) => re.test(host))) return false;
+  if (!host.includes('.')) return false;
+  return true;
+}
+
 // 子资源抓取超时（ms）：挂起/很慢的资源（CDN 连不上、冷却限速）最多拖这个时长就放弃，
 // 不再无限拖住整份样式表/整次抓取（实测某 CSS 一堆 url() 串行拉挂 30s）。var 供测试压低覆盖。
 var ASSET_FETCH_TIMEOUT_MS = 8000;
@@ -78,11 +127,13 @@ function blobToDataUrl(blob) {
  * 4) 仍失败返回 null（调用方保留原 URL）。
  */
 async function fetchAssetToDataUrl(url) {
+  // SSRF 防护：内容脚本直连前即拦截非 https / 本机 / 内网 / 保留网段地址，且禁止重定向
+  if (!isSafeAssetUrl(url)) return null;
   const pageReferer = document.baseURI;
   for (const opts of [
-    { credentials: "omit" },
-    { credentials: "omit", referrerPolicy: "unsafe-url", referrer: pageReferer },
-    { credentials: "omit", referrerPolicy: "no-referrer" },
+    { credentials: "omit", redirect: "error" },
+    { credentials: "omit", referrerPolicy: "unsafe-url", referrer: pageReferer, redirect: "error" },
+    { credentials: "omit", referrerPolicy: "no-referrer", redirect: "error" },
   ]) {
     try {
       const resp = await fetchWithTimeout(url, opts, ASSET_FETCH_TIMEOUT_MS);
@@ -196,7 +247,8 @@ async function inlineStylesheets(doc, baseUrl, budget) {
     const href = link.getAttribute("href");
     if (!href) return;
     const abs = new URL(href, baseUrl).href;
-    const resp = await fetchWithTimeout(abs, { credentials: "omit", referrerPolicy: "no-referrer" }, ASSET_FETCH_TIMEOUT_MS).catch(() => null);
+    if (!isSafeAssetUrl(abs)) return;
+    const resp = await fetchWithTimeout(abs, { credentials: "omit", referrerPolicy: "no-referrer", redirect: "error" }, ASSET_FETCH_TIMEOUT_MS).catch(() => null);
     if (!resp || !resp.ok) return;
     const css = await resp.text();
     const rewritten = await rewriteCssUrls(css, abs, budget);

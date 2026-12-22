@@ -69,8 +69,18 @@ chrome.storage.onChanged.addListener((changes) => {
 
 // 监听来自 content script 或 popup 的消息
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+  // 仅允许本扩展自身发出的消息
+  if (!sender || sender.id !== chrome.runtime.id) {
+    sendResponse({ success: false, error: 'Forbidden sender' });
+    return;
+  }
+
   if (request.action === 'uploadContent') {
-    // 从 content script 接收内容并上传
+    // 仅允许扩展特权页（popup/sidepanel/options，无 sender.tab）发起上传，防止网页内 content script 越权代理任意请求
+    if (sender.tab) {
+      sendResponse({ success: false, error: 'Forbidden sender' });
+      return;
+    }
     uploadToServer(request.data, request.serverUrl, request.token)
       .then(result => sendResponse({ success: true, data: result }))
       .catch(error => {
@@ -82,6 +92,10 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   }
 
   if (request.action === 'copyToClipboard') {
+    if (sender.tab) {
+      sendResponse({ success: false, error: 'Forbidden sender' });
+      return;
+    }
     // 处理剪贴板复制请求
     copyToClipboard(request.text)
       .then(() => sendResponse({ success: true }))
@@ -150,21 +164,24 @@ const BLOCKED_IPV4 = [
   /^2[45]\d\./,                      // 240.0.0.0/4 保留（含 255.255.255.255）
 ];
 
-// 内网专用/不可路由域名后缀（无法本地解析 DNS，只能挡这些明确不可能放行的后缀）
-const BLOCKED_HOST_SUFFIXES = ['.local', '.localhost', '.internal', '.home.arpa', '.lan', '.corp', '.intranet'];
+// 内网专用/不可路由域名后缀与常见 DNS 反射/本机回环泛解析域（无法在 SW 中本地解析 DNS，显式封禁）
+const BLOCKED_HOST_SUFFIXES = [
+  '.local', '.localhost', '.internal', '.home.arpa', '.lan', '.corp', '.intranet', '.localdomain',
+  '.nip.io', '.sslip.io', '.xip.io', '.localtest.me', '.lvh.me', '.vcap.me',
+];
+const BLOCKED_EXACT_HOSTS = new Set(['localhost', 'nip.io', 'sslip.io', 'xip.io', 'localtest.me', 'lvh.me', 'vcap.me']);
 
 /** IPv6 字面地址（hostname 带方括号，URL 解析器已压缩成标准形式）：拒回环/ULA/链路本地/组播/内嵌 IPv4 等 */
 function isBlockedIpv6(host) {
   const inner = host.slice(1, -1);
-  // 内嵌 IPv4 的过渡形式（IPv4-mapped / NAT64 / 6to4 / Teredo）一律拒——无法安全判定内嵌地址
-  if (inner.startsWith('::ffff:') || inner.startsWith('64:ff9b:') || inner.startsWith('2002:')) return true;
-  if (inner === '::' || inner === '::1') return true;
+  // 任意 :: 前缀（含 :: 未指定、::1 回环、::ffff: IPv4-mapped、::7f00:1 IPv4-compatible）及 NAT64/6to4/Discard 一律拒
+  if (inner.startsWith('::') || inner.startsWith('64:ff9b:') || inner.startsWith('2002:') || inner.startsWith('100:')) return true;
   const groups = inner.split(':');
   const first = parseInt(groups[0] || '0', 16);
   if ((first & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
   if ((first & 0xffc0) === 0xfe80) return true; // fe80::/10 链路本地
   if ((first & 0xff00) === 0xff00) return true; // ff00::/8 组播
-  if (first === 0x2001 && (groups[1] === 'db8' || groups[1] === '0' || groups[1] === '0000')) return true; // 文档 / Teredo
+  if (first === 0x2001 && (groups[1] === 'db8' || groups[1] === '0' || groups[1] === '0000' || groups[1] === '')) return true; // 文档 / Teredo
   return false;
 }
 
@@ -172,11 +189,13 @@ function isSafeAssetUrl(url) {
   let u;
   try { u = new URL(url); } catch { return false; }
   if (u.protocol !== 'https:') return false; // 只抓 https（挡 http://localhost/私网明文）
-  const host = u.hostname.toLowerCase();
+  // 剥离尾部点号（防 https://localhost./、https://intra.local./ 绕过后缀与等值判定）
+  const host = u.hostname.toLowerCase().replace(/\.+$/, '');
+  if (!host) return false;
 
   if (host.startsWith('[')) return !isBlockedIpv6(host);
 
-  if (host === 'localhost' || BLOCKED_HOST_SUFFIXES.some((s) => host.endsWith(s))) return false;
+  if (BLOCKED_EXACT_HOSTS.has(host) || BLOCKED_HOST_SUFFIXES.some((s) => host.endsWith(s))) return false;
   if (BLOCKED_IPV4.some((re) => re.test(host))) return false;
   // 单标签主机名（https://intranet/、https://wiki/）= 典型内网短名，且公网无法解析 → 直接拒
   if (!host.includes('.')) return false;
@@ -200,6 +219,11 @@ function arrayBufferToBase64(buf) {
 async function uploadToServer(data, serverUrl, token) {
   try {
     const url = new URL(serverUrl);
+    const host = url.hostname.toLowerCase().replace(/\.+$/, '');
+    const isLocalDev = host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
+    if (url.protocol !== 'https:' && !(url.protocol === 'http:' && isLocalDev)) {
+      throw new Error('服务器地址必须使用 HTTPS（仅本机开发允许 HTTP）');
+    }
 
     // full 自包含抓取：multipart 上传最终 HTML（信息栏 + meta + 字段区 + 排序脚本已烘进页面）→ /api/upload
     if (data && data.wrapped) {

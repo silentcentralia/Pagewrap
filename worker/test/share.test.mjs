@@ -3,15 +3,18 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { handleShare, handleUpload, handleView, sanitizeMeta } from "../src/share.js";
+import { handleUploadAsset } from "../src/assets.js";
 
 const MB = 1024 * 1024;
 
-function makeEnv() {
+function makeEnv(extra = {}) {
   const puts = [];
   const env = {
+    ALLOW_OPEN_MODE: "true",
     SHARE_BUCKET: {
       put: async (key, value, opts) => { puts.push({ key, value, opts }); }
-    }
+    },
+    ...extra
   };
   return { env, puts };
 }
@@ -53,6 +56,21 @@ function makeUploadRequest(fields, extra = {}) {
     ...extra
   };
 }
+
+test("fail-closed: 未配多用户且未显式 ALLOW_OPEN_MODE=true → share/upload/upload-asset 一律 503 且不写 R2", async () => {
+  const { env, puts } = makeEnv({ ALLOW_OPEN_MODE: "" });
+  const r1 = await handleShare(makeShareRequest({ html: "<p>x</p>", title: "t" }), env);
+  assert.equal(r1.status, 503);
+  const r2 = await handleUpload(makeUploadRequest({
+    file: { type: "text/html", name: "p.html", size: 10, text: async () => "<p>x</p>" }
+  }), env);
+  assert.equal(r2.status, 503);
+  const form = new FormData();
+  form.set("file", new File([new Uint8Array([1, 2, 3])], "x.png", { type: "image/png" }));
+  const r3 = await handleUploadAsset(new Request("https://account.example.com/api/upload-asset", { method: "POST", body: form }), env);
+  assert.equal(r3.status, 503);
+  assert.equal(puts.length, 0, "未通过鉴权不得写入 R2");
+});
 
 test("handleShare: HTML 小于 5MB 字节 → 200 success 且写入 R2", async () => {
   const { env, puts } = makeEnv();
