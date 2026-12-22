@@ -13,10 +13,11 @@ import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import vm from 'node:vm';
 
 const require = createRequire(import.meta.url);
 const EXT = path.resolve(new URL('.', import.meta.url).pathname, '..');
-const { chromeManifest, firefoxManifest, EXT_FILES, assertVersionSync, writeZip, collectFiles, crc32 } = require(path.join(EXT, 'build.js'));
+const { chromeManifest, firefoxManifest, EXT_FILES, CONTENT_MINIFY_FILES, minifyJs, assertVersionSync, writeZip, collectFiles, crc32 } = require(path.join(EXT, 'build.js'));
 const baseManifest = JSON.parse(fs.readFileSync(path.join(EXT, 'manifest.json'), 'utf8'));
 const pkg = JSON.parse(fs.readFileSync(path.join(EXT, 'package.json'), 'utf8'));
 const buildSrc = fs.readFileSync(path.join(EXT, 'build.js'), 'utf8');
@@ -46,14 +47,15 @@ test('build: Firefox manifest 去 Chrome 专属字段、留 Firefox 专属字段
   assert.equal(cr.browser_specific_settings, undefined, 'Chrome 无 browser_specific_settings');
 });
 
-test('build: Firefox 后台走 scripts 数组 + 去 default_popup + 侧栏快捷键；Chrome 保持 service_worker', () => {
+test('build: Firefox 后台走 scripts 数组 + 侧栏快捷键；Chrome 保持 service_worker；双端均为纯侧栏模式（无 default_popup）', () => {
   const ff = firefoxManifest();
   const cr = chromeManifest();
   assert.deepEqual(ff.background, { scripts: ['background.js'], type: 'module' }, 'Firefox 用 background.scripts（109-132 无 service_worker）');
-  assert.equal(ff.action.default_popup, undefined, 'Firefox 去 default_popup（点图标触发 action.onClicked → 开侧栏）');
+  assert.equal(ff.action.default_popup, undefined, 'Firefox 无 default_popup（点图标触发 action.onClicked → 开侧栏）');
   assert.ok(ff.commands && ff.commands._execute_sidebar_action, 'Firefox 有 _execute_sidebar_action 快捷键');
   assert.equal(cr.background.service_worker, 'background.js', 'Chrome 保持 service_worker');
-  assert.ok(cr.action.default_popup, 'Chrome 保留 default_popup');
+  assert.equal(cr.action.default_popup, undefined, 'Chrome 无 default_popup（纯侧栏模式，由 openPanelOnActionClick 打开侧栏）');
+  assert.equal(cr.action.default_title, '网页分享助手', '保留工具栏标题');
 });
 
 test('build: 两个 manifest 的 content_scripts 与文件清单一致（同一套源文件分发到双端）', () => {
@@ -65,6 +67,9 @@ test('build: 两个 manifest 的 content_scripts 与文件清单一致（同一�
     assert.ok(fs.existsSync(path.join(EXT, f)), `EXT_FILES 条目存在：${f}`);
   }
   assert.ok(!EXT_FILES.includes('browser-api.js'), '已删除的 browser-api.js 不得留在清单里');
+  assert.ok(!EXT_FILES.includes('popup.html'), '已删除的 popup.html 不得留在清单里');
+  assert.ok(!EXT_FILES.includes('overlayscrollbars-init.js'), '已删除的 overlayscrollbars-init.js 不得留在清单里');
+  assert.ok(!EXT_FILES.some((f) => f.includes('overlayscrollbars')), '已删除的 overlayscrollbars 资源不得留在清单里');
 });
 
 // ---- F47 Firefox 上架合规：数据收集声明 + 正式扩展 ID + 最低版本 140 ----
@@ -114,7 +119,7 @@ test('build: minimum_chrome_version 只在 Chrome/Edge 包内（Firefox 不识�
 });
 
 test('build: 扩展页无内联脚本（否则显式 CSP 会直接打死页面）', () => {
-  for (const f of ['popup.html', 'sidepanel.html', 'options.html']) {
+  for (const f of ['sidepanel.html', 'options.html']) {
     const html = fs.readFileSync(path.join(EXT, f), 'utf8');
     // <script src="..."> 允许；<script>...</script>（内联体）不允许
     const inline = html.match(/<script(?![^>]*\bsrc=)[^>]*>[\s\S]*?<\/script>/gi) || [];
@@ -140,7 +145,7 @@ test('build: 自有脚本无 eval/new Function/importScripts（MV3 CSP 与商店
 });
 
 test('build: 扩展页只加载本地脚本/样式（无远程资源 → 商店「无远程代码」声明成立）', () => {
-  for (const f of ['popup.html', 'sidepanel.html', 'options.html']) {
+  for (const f of ['sidepanel.html', 'options.html']) {
     const html = fs.readFileSync(path.join(EXT, f), 'utf8');
     const refs = [...html.matchAll(/(?:src|href)\s*=\s*"([^"]+)"/gi)].map(m => m[1]);
     for (const r of refs) {
@@ -204,4 +209,71 @@ test('build: 自写 zip 打包器产出合法归档（零依赖：deflate + crc3
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+// ---- 内容脚本构建期精简器（minifyJs）单测 ----
+
+test('build minifyJs: 保留字符串/URL、正则字面量、嵌套模板字面量、除法与 ASI 换行，同时剥除注释与冗余缩进', () => {
+  const sample = `
+    // 顶部注释
+    /* 多行
+       块注释 */
+    function check(x, obj) {
+      const url1 = "https://example.com/a//b/*not-comment*/";
+      const url2 = 'http://x.test/path?q=1&b=\\'quoted\\'';
+      const re1 = /https?:\\/\\/[^/\\s]+/gi; // 行尾注释
+      const re2 = /[a/b/*]/;
+      if (x) /foo\\/bar/.test(url1);
+      const div1 = (10 + 20) / 2;
+      const div2 = obj.return / 2;
+      const tmpl = \`line1 // keep
+        line2 /* keep */ \${\`nested \${/* inner comment */ x + 1}\`}
+      end\`;
+      const sum = 1 + /* sep */ +2;
+      return { url1, url2, re1, re2, div1, div2, tmpl, sum };
+    }
+    function asiTest() {
+      return/*
+      */42;
+    }
+  `;
+  const min = minifyJs(sample, 'sample.js');
+  assert.ok(!min.includes('顶部注释') && !min.includes('块注释') && !min.includes('行尾注释') && !min.includes('inner comment'), '剥除全部注释');
+  assert.ok(min.includes('"https://example.com/a//b/*not-comment*/"'), '保留双引号 URL 与伪注释');
+  assert.ok(min.includes("'http://x.test/path?q=1&b=\\'quoted\\''"), '保留单引号与转义');
+  assert.ok(min.includes('/https?:\\/\\/[^/\\s]+/gi'), '保留正则字面量');
+  assert.ok(min.includes('/[a/b/*]/'), '保留正则字符类里的斜杠与星号');
+  assert.ok(min.includes('line1 // keep\n        line2 /* keep */'), '完整保留模板字面量内的换行、缩进与注释样式文本');
+
+  // 真实执行验证语义完全等价
+  const ctx = {};
+  vm.runInNewContext(min + '\nthis.res = check(5, { return: 8 }); this.asi = asiTest();', ctx);
+  assert.equal(ctx.res.url1, 'https://example.com/a//b/*not-comment*/');
+  assert.equal(ctx.res.url2, "http://x.test/path?q=1&b='quoted'");
+  assert.equal(ctx.res.re1.test('https://a.test/x'), true);
+  assert.equal(ctx.res.re2.test('/'), true);
+  assert.equal(ctx.res.div1, 15);
+  assert.equal(ctx.res.div2, 4);
+  assert.equal(ctx.res.tmpl, 'line1 // keep\n        line2 /* keep */ nested 6\n      end');
+  assert.equal(ctx.res.sum, 3);
+  assert.equal(ctx.asi, undefined, '含换行的块注释维持 ASI（return 后换行返回 undefined）');
+});
+
+test('build minifyJs: 压缩 Readability.js 与全部 content-*.js 且均通过语法校验并显著减小体积', () => {
+  assert.ok(CONTENT_MINIFY_FILES.has('vendor/readability/Readability.js'), '包含 Readability.js');
+  assert.ok(!CONTENT_MINIFY_FILES.has('vendor/dompurify/purify.min.js'), '跳过已压缩的 .min.js');
+  let totalBefore = 0;
+  let totalAfter = 0;
+  for (const rel of CONTENT_MINIFY_FILES) {
+    const raw = fs.readFileSync(path.join(EXT, rel), 'utf8');
+    const min = minifyJs(raw, rel);
+    assert.doesNotThrow(() => new vm.Script(min, { filename: rel }), `${rel} 精简后为合法 JS`);
+    const b = Buffer.byteLength(raw, 'utf8');
+    const a = Buffer.byteLength(min, 'utf8');
+    assert.ok(a < b, `${rel} 体积应减小（${b} -> ${a}）`);
+    totalBefore += b;
+    totalAfter += a;
+  }
+  const ratio = (totalBefore - totalAfter) / totalBefore;
+  assert.ok(ratio > 0.3, `内容脚本总压缩率应 > 30%（实际 ${(ratio * 100).toFixed(1)}%，${totalBefore} -> ${totalAfter} bytes）`);
 });

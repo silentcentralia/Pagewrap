@@ -160,6 +160,9 @@ var previewInfo = document.getElementById('previewInfo');
 
 var previewPane = document.getElementById('previewPane');
 
+// 侧栏惰性预览（U-04）：切到非预览卡的 tab 时延后赋值 previewFrame.srcdoc，待展开 #captureBody 再渲染
+var pendingPreviewCapture = null;
+
 var saveBtn = document.getElementById('saveBtn');
 
 var copyLink = document.getElementById('copyLink');
@@ -168,10 +171,6 @@ var copyLink = document.getElementById('copyLink');
 
 // 摘要元素
 var summaryBtn = document.getElementById('summaryBtn');
-
-var llmProfileBar = document.getElementById('llmProfileBar');
-
-var panelLlmSelect = document.getElementById('panelLlmSelect');
 
 var summarySection = document.getElementById('summarySection');
 
@@ -312,21 +311,6 @@ async function refreshPanelLlmUi() {
       wsHint: ws.hint || '',
       providerName: (active && active.name) || '',
     };
-    if (llmProfileBar && panelLlmSelect) {
-      if (profiles.length > 1) {
-        panelLlmSelect.innerHTML = '';
-        for (const p of profiles) {
-          const opt = document.createElement('option');
-          opt.value = p.id;
-          opt.textContent = p.model ? `${p.name} · ${p.model}` : p.name;
-          if (p.id === llm.activeProfileId) opt.selected = true;
-          panelLlmSelect.appendChild(opt);
-        }
-        llmProfileBar.style.display = 'flex';
-      } else {
-        llmProfileBar.style.display = 'none';
-      }
-    }
     syncQaWebSearchBtn(panelTabId);
   } catch (_) { /* 读取配置失败不阻塞面板 */ }
 }

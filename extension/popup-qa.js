@@ -24,7 +24,17 @@ const QA_ERR_LABELS = { timeout: '回答超时：LLM 端点长时间无响应，
 // 侧栏切页恢复 = 缓存里的 qa.sceneCapture 与 currentCapture 同对象 → 原样取回多对话。
 function ensureQa() {
   if (currentQa && currentQa.sceneCapture !== currentCapture) currentQa = null;
-  if (!currentQa) currentQa = { sceneCapture: currentCapture, conversations: [], activeIndex: 0 };
+  if (!currentQa) {
+    const qa = { conversations: [], activeIndex: 0 };
+    // sceneCapture 持住可能达 48MB 的整页抓取对象：设为不可枚举，防止任何 JSON.stringify 误序列化（U-01 纵深防御）
+    Object.defineProperty(qa, 'sceneCapture', {
+      value: currentCapture,
+      writable: true,
+      configurable: true,
+      enumerable: false,
+    });
+    currentQa = qa;
+  }
   return currentQa;
 }
 

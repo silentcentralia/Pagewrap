@@ -93,13 +93,6 @@ copyLink.addEventListener('click', async () => {
 });
 
 summaryBtn.addEventListener('click', generateSummary);
-if (panelLlmSelect) {
-  panelLlmSelect.addEventListener('change', async () => {
-    if (!panelLlmSelect.value) return;
-    await LLMClient.setActiveProfile(panelLlmSelect.value);
-    await refreshPanelLlmUi();
-  });
-}
 // 取消按钮：中止**当前展示 tab** 正在进行的那次摘要（句柄按 tab 归属，不会误中止别人的）
 summaryCancelBtn.addEventListener('click', () => {
   const ctrl = tabAbort('summary');
@@ -277,12 +270,17 @@ function setAccordionState(header, body, expanded) {
   }
   header.classList.toggle('collapsed', !expanded);
   body.classList.toggle('expanded', expanded);
+  // U-04 惰性预览：展开「网页抓取」卡片时，若存在延后未渲染的 previewFrame.srcdoc，此时再写入 iframe
+  if (expanded && header === captureHeader && typeof hydratePendingPreview === 'function') {
+    hydratePendingPreview();
+  }
   // 展开/收起会同时改变两张卡的可点性（本卡变不可点、被收起的那张变可点）→ 统一重算
   for (const f of accordionFrames) syncFrameInteractivity(f);
 }
 
-function setAccordion(header, body, expanded) {
-  if (accordionAnimBusy || !accordionAnimationsEnabled()) {
+function setAccordion(header, body, expanded, opts = {}) {
+  if (opts.animate === false || accordionAnimBusy || !accordionAnimationsEnabled()) {
+    if (opts.animate === false) flushAccordionAnimations();
     setAccordionState(header, body, expanded);
     return;
   }
@@ -297,21 +295,25 @@ function setAccordion(header, body, expanded) {
 // 可折叠体是否有内容：驱动箭头显隐与标题栏可点性。内容产生（抓取成功 / 摘要生成成功 / 有问答轮次）置 true，
 // 内容清空（切到无缓存 tab）置 false。箭头显隐完全在 CSS（.has-content + .collapsed，用 visibility 占位）；
 // 控件区（.acc-static）常驻显示，不随折叠收起（F60，2026-11-24）。
-function setFrameCollapsible(header, collapsible) {
+function setFrameCollapsible(header, collapsible, opts = {}) {
   const frame = findFrame(header);
   if (!frame) return;
   frame.collapsible = !!collapsible;
   if (frame.section) frame.section.classList.toggle('has-content', !!collapsible);
   syncFrameInteractivity(frame);
-  if (!frame.collapsible && frame.body.classList.contains('expanded')) setAccordion(header, frame.body, false);
+  if (!frame.collapsible && frame.body.classList.contains('expanded')) setAccordion(header, frame.body, false, opts);
 }
 
 // 内容产生时自动展开对应 frame（成为唯一展开项）：抓取完成 → 网页抓取，摘要完成 → AI 摘要，新提问 → 网页问答。
 // 无可折叠内容（箭头未显示）时不展开——与用户点标题栏同一套守卫。
-function expandFrame(header) {
+function expandFrame(header, opts = {}) {
   const frame = findFrame(header);
-  if (!frame || !frame.collapsible || frame.body.classList.contains('expanded')) return;
-  setAccordion(header, frame.body, true);
+  if (!frame || !frame.collapsible) return;
+  if (frame.body.classList.contains('expanded')) {
+    if (header === captureHeader && typeof hydratePendingPreview === 'function') hydratePendingPreview();
+    return;
+  }
+  setAccordion(header, frame.body, true, opts);
 }
 
 // 当前展开的是哪一张卡（返回标题栏 id；无展开项 → null）。
@@ -326,16 +328,17 @@ function currentExpandedFrameId() {
 
 // 恢复某 tab 上次的展开项（侧栏切回时调用，必须在 showCapturedContent **之后**——那里会把抓取 frame 置为展开）。
 // 记的是「全收起」或目标已失效/此刻无可折叠内容 → 保持全收起（不展开空 body，与缓存时的视图一致）。
-function restoreExpandedFrame(id) {
+// opts.animate=false：侧栏切 tab 恢复时瞬时切换，不做 FLIP 动画（U-04）。
+function restoreExpandedFrame(id, opts = {}) {
   const header = id ? document.getElementById(id) : null;
   const frame = header ? findFrame(header) : null;
   if (!frame || !frame.collapsible) {
     for (const f of accordionFrames) {
-      if (f.body.classList.contains('expanded')) setAccordion(f.header, f.body, false);
+      if (f.body.classList.contains('expanded')) setAccordion(f.header, f.body, false, opts);
     }
     return;
   }
-  setAccordion(frame.header, frame.body, true);
+  setAccordion(frame.header, frame.body, true, opts);
 }
 
 function wireFrame(sectionId, headerId, bodyId) {

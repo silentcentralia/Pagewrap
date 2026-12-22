@@ -44,7 +44,6 @@
     }
   ],
   "action": {
-    "default_popup": "popup.html",
     "default_title": "网页分享助手"
   },
   "side_panel": {

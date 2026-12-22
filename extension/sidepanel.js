@@ -19,9 +19,10 @@
  * 关闭标签页即丢弃该 tab 的全部状态（onRemoved）；侧栏关闭也一并清空（不持久化大文件）。
  */
 
-// 侧栏当前展示的标签页 id。加载时初始化为活动 tab，后续 onActivated 据此判断是否切换。
+// 侧栏当前展示的标签页 id 与所属窗口 id。加载时初始化为活动 tab，后续 onActivated 据此判断是否切换。
 // 同步更新 lastTabId 后再做切换逻辑，避免快速切 tab 时读到旧值。
 let lastTabId = null;
+let myWindowId = null;
 
 // per-tab 会话内存缓存：tabId → { url, capture, summary, qa, fieldSel, accordion }。LRU，上限淘汰最旧。
 const tabCache = new Map();
@@ -33,22 +34,35 @@ const CACHE_MAX_BYTES = 40 * 1024 * 1024;
 
 // 已被关闭的 tab：其异步任务（抓取/摘要/上传）迟到时不再为它建缓存条目（否则关了 tab 还在占内存）
 const closedTabIds = new Set();
+const CLOSED_TAB_IDS_MAX = 500;
 
-// 近似字节：抓取 HTML/文本 + 摘要 JSON + 问答 JSON（F37）；触发 GC 的才是这个引用持住的那份大字符串
-const entryBytes = (e) => {
+// 近似字节：抓取 HTML/文本 + 摘要 JSON + 问答各轮文本长度（U-01：绝不 JSON.stringify(e.qa)，
+// 否则会把 qa.sceneCapture 里的 48MB 抓取对象再序列化一遍造成卡顿与双倍计量）
+function entryBytes(e) {
   const capLen = e.capture ? (e.capture.html || '').length + (e.capture.text || '').length : 0;
+  let qaLen = 0;
+  if (e.qa && Array.isArray(e.qa.conversations)) {
+    for (const conv of e.qa.conversations) {
+      if (!conv || !Array.isArray(conv.turns)) continue;
+      for (const t of conv.turns) {
+        if (!t) continue;
+        qaLen += (t.q ? t.q.length : 0) + (t.a ? t.a.length : 0);
+      }
+    }
+  }
   return capLen
     + (e.summary ? JSON.stringify(e.summary).length : 0)
-    + (e.qa ? JSON.stringify(e.qa).length : 0)
+    + qaLen
     + (e.fieldSel ? JSON.stringify(e.fieldSel).length : 0) // F39 字段快捷选择（per-tab，体积可忽略）
     + (e.accordion ? e.accordion.length : 0); // 该 tab 上次展开的是哪张卡（F53 折叠状态，几个字节）
-};
+}
 
 function emptyTabEntry(url = null) {
   return { url, capture: null, summary: null, qa: null, fieldSel: null, accordion: null, _bytes: 0 };
 }
 
 // 写入（或新建）某 tab 的缓存条目并按 MRU 排序 + 双重逐出（超条数 或 超字节预算 → 删头 = 最旧）
+// U-01：单条超大抓取（>40MB）且 tabCache.size === 1 时绝不自我逐出刚刚写入的条目。
 function storeTabEntry(tabId, entry) {
   if (closedTabIds.has(tabId)) return; // 已关闭的 tab：不留条目
   entry._bytes = entryBytes(entry);
@@ -56,7 +70,7 @@ function storeTabEntry(tabId, entry) {
   tabCache.set(tabId, entry);
   let total = 0;
   for (const e of tabCache.values()) total += e._bytes;
-  while (tabCache.size > CACHE_MAX_TABS || total > CACHE_MAX_BYTES) {
+  while (tabCache.size > CACHE_MAX_TABS || (total > CACHE_MAX_BYTES && tabCache.size > 1)) {
     const oldestKey = tabCache.keys().next().value;
     total -= tabCache.get(oldestKey)._bytes;
     tabCache.delete(oldestKey);
@@ -91,6 +105,7 @@ function archiveCaptureToOrigin(tabId, capture, statusText) {
   // 抓取结果是新的场景令牌：旧摘要/问答的上下文已过期（与新抓取落地时的语义一致）
   entry.summary = null;
   entry.qa = null;
+  entry.accordion = 'captureHeader';
   storeTabEntry(tabId, entry);
   return true;
 }
@@ -142,6 +157,13 @@ function resetPanelForNewTab() {
 
   const setDisplay = (id, v) => { const el = document.getElementById(id); if (el) el.style.display = v; };
   setDisplay('previewPane', 'none');
+  // U-04：清空 previewFrame 的 onload 与 srcdoc，让未抓取/已关闭 tab 立即释放旧 iframe DOM 与解码图片
+  if (typeof window.clearPreviewFrame === 'function') {
+    window.clearPreviewFrame();
+  } else {
+    const pf = document.getElementById('previewFrame');
+    if (pf) { pf.onload = null; pf.removeAttribute('srcdoc'); }
+  }
   setDisplay('fieldQuick', 'none'); // F39 字段快捷选择随摘要一并隐藏
   // 保存/摘要/提问按钮在未抓取态均保持可点击（摘要/提问会自动按主要内容抓取；禁用态统一由 applyBusyDom 决定）
 
@@ -158,7 +180,7 @@ function resetPanelForNewTab() {
   if (typeof window.setFrameCollapsible === 'function') {
     for (const id of ['captureHeader', 'summaryHeader', 'qaHeader']) {
       const el = document.getElementById(id);
-      if (el) window.setFrameCollapsible(el, false);
+      if (el) window.setFrameCollapsible(el, false, { animate: false });
     }
   }
 
@@ -192,9 +214,15 @@ function activatePanelTab(tabId) {
     window.currentSummary = entry.summary;
     window.currentQa = entry.qa || null; // 恢复该 tab 自己的问答对话（F37）——showCapturedContent 内按场景令牌重渲染
     window.currentFieldSel = entry.fieldSel || null; // F39 恢复该 tab 自己的字段勾选（showCapturedContent → renderFieldChips 渲染）
-    if (typeof window.showCapturedContent === 'function') window.showCapturedContent(); // 渲染预览（结果按钮随后由 UI 状态复原）
-    // 最后再还原该 tab 自己的折叠状态（必须晚于 showCapturedContent——它会把网页抓取 frame 置为展开）。
-    if (typeof window.restoreExpandedFrame === 'function') window.restoreExpandedFrame(entry.accordion);
+    // U-04：若该 tab 上次展开的不是「网页抓取」，延后渲染 previewFrame.srcdoc（展开抓取卡时再填）；
+    // 同时 autoExpand:false + restoreExpandedFrame(animate:false) 避免切 tab 触发两次 FLIP 动画。
+    const deferPreview = entry.accordion !== 'captureHeader';
+    if (typeof window.showCapturedContent === 'function') {
+      window.showCapturedContent({ autoExpand: false, deferPreview });
+    }
+    if (typeof window.restoreExpandedFrame === 'function') {
+      window.restoreExpandedFrame(entry.accordion, { animate: false });
+    }
     // 该 tab 离开时没有留下任何抓取状态徽章（例如内容由直接改状态的路径写入）→ 给一句恢复提示。
     // 有自己徽章的（「抓取完成 · 用时 …」等）保持它自己的文案不被覆盖。
     if (!panelUiOf(tabId).badges.capture) showCaptureStatus('已恢复此页上次的抓取与摘要', 'success', tabId);
@@ -208,19 +236,35 @@ function activatePanelTab(tabId) {
 
 // 监听 tab 切换，把侧栏内容同步到当前标签页；切回某 tab 时恢复它自己的内容与 UI 状态。
 async function initTabSync() {
-  // 初始化 lastTabId / panelTabId 为当前活动 tab，确保「首次加载后切走再切回」也能正确判断。
+  // 初始化 lastTabId / panelTabId / myWindowId 为当前窗口的活动 tab，确保「首次加载后切走再切回」也能正确判断，
+  // 且只响应本窗口内的标签切换（U-04：忽略其他窗口的 onActivated）。
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (tab) { lastTabId = tab.id; panelTabId = tab.id; }
+    if (tab) {
+      lastTabId = tab.id;
+      panelTabId = tab.id;
+      if (tab.windowId != null) myWindowId = tab.windowId;
+    }
+    if (myWindowId == null && chrome.windows && typeof chrome.windows.getCurrent === 'function') {
+      const win = await chrome.windows.getCurrent();
+      if (win && win.id != null) myWindowId = win.id;
+    }
   } catch (_) { /* 查询失败静默：onActivated 兜底会在下次切换时重置 */ }
 
   if (chrome.tabs && chrome.tabs.onActivated) {
-    chrome.tabs.onActivated.addListener(({ tabId }) => activatePanelTab(tabId));
+    chrome.tabs.onActivated.addListener((info) => {
+      if (!info) return;
+      if (myWindowId != null && info.windowId != null && info.windowId !== myWindowId) return;
+      activatePanelTab(info.tabId);
+    });
   }
   // 关闭标签页即丢弃它的内容缓存与 UI 状态（会话内存级；也避免它迟到的异步结果重新建条目）
   if (chrome.tabs && chrome.tabs.onRemoved) {
     chrome.tabs.onRemoved.addListener((tabId) => {
       closedTabIds.add(tabId);
+      while (closedTabIds.size > CLOSED_TAB_IDS_MAX) {
+        closedTabIds.delete(closedTabIds.values().next().value);
+      }
       tabCache.delete(tabId);
       dropPanelUiState(tabId);
       if (lastTabId === tabId) lastTabId = null; // 避免下次切 tab 时把已关闭的 tab 当「旧 tab」缓存回去

@@ -25,7 +25,7 @@ pagewrap/
 │   ├── manifest.json # 扩展基础清单
 │   ├── modules.json  # 脚本加载与构建清单
 │   ├── build.js      # 构建与打包脚本（输出到 extension/dist/）
-│   ├── vendor/       # 随包分发的第三方库（Readability、DOMPurify、OverlayScrollbars）
+│   ├── vendor/       # 随包分发的第三方库（Readability、DOMPurify）
 │   └── test/         # 扩展单元测试
 ├── worker/           # Cloudflare Worker 后端
 │   ├── src/          # 路由、认证、分享、管理后台、页面渲染与工具模块

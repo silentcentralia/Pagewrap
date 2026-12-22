@@ -2,7 +2,6 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
-  <link rel="stylesheet" href="vendor/overlayscrollbars/overlayscrollbars.min.css">
   <style>
     * {
       box-sizing: border-box;
@@ -76,11 +75,6 @@
     ::-webkit-scrollbar-track { background: transparent; }
     ::-webkit-scrollbar-thumb { background: light-dark(rgba(0,0,0,0.22), rgba(255,255,255,0.22)); border-radius: 3px; }
     ::-webkit-scrollbar-thumb:hover { background: light-dark(rgba(0,0,0,0.35), rgba(255,255,255,0.35)); }
-    /* OverlayScrollbars 自绘滚动条主题：细、低饱和灰，贴合品牌（OS 隐藏原生滚动条后生效） */
-    .os-scrollbar { --os-size: 8px; }
-    .os-scrollbar .os-scrollbar-track { background: transparent; }
-    .os-scrollbar .os-scrollbar-handle { background: light-dark(rgba(0,0,0,0.28), rgba(255,255,255,0.28)); }
-    .os-scrollbar .os-scrollbar-handle:hover { background: light-dark(rgba(0,0,0,0.45), rgba(255,255,255,0.45)); }
 
     .container {
       /* 尺寸与滚动模型（2026-09-23 二轮）：容器是竖向 flex 列，负责「展开的 frame 吃掉剩余空间、
@@ -402,6 +396,7 @@
       border-radius: 0;
       visibility: visible; /* 展开立即可见 */
       opacity: 1;
+      scrollbar-gutter: stable;
     }
     /* 展开态内容体：被展开的 frame 里唯一会滚的东西（flex:1 + min-height:0 + overflow:auto）。
        其他 frame 的标题+控件永远在流内完整可见，与它同在屏上。 */
@@ -782,25 +777,6 @@
       font-weight: 600;
     }
     .qa-ghost-btn.on:hover { background: var(--brand-2); color: var(--brand-ink-soft); }
-    .llm-quick-bar {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      margin-bottom: 8px;
-    }
-    .llm-quick-bar select {
-      flex: 1;
-      min-width: 0;
-      padding: 5px 8px;
-      font-size: 12px;
-      font-family: inherit;
-      color: var(--text-1);
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      outline: none;
-    }
-    .llm-quick-bar select:focus { border-color: var(--brand-7); }
     .qa-send-btn {
       padding: 4px 14px;
       font-size: 12px;
@@ -917,10 +893,6 @@
       </div>
       <!-- 不可折叠区：字段快捷选择 + 生成摘要（先选字段、再点生成） + 进度/状态 -->
       <div class="acc-static">
-        <!-- 多平台配置快捷切换：仅在设置页配置了 ≥2 个 LLM 平台时显示，单配置时隐藏占零高度 -->
-        <div id="llmProfileBar" class="llm-quick-bar" style="display:none;">
-          <select id="panelLlmSelect" title="切换当前使用的 LLM 平台/模型" aria-label="切换 LLM 平台"></select>
-        </div>
         <!-- F39 字段快捷选择：置于生成按钮之前（先选字段、再点生成，符合点击与认知顺序）；
              设置页字段的勾选按钮，默认 = 设置页 enabled，仅当前页生效（侧栏按 tabId 缓存） -->
         <div id="fieldQuick" style="display:none;margin-bottom:12px;">
@@ -1000,8 +972,6 @@
   <script src="llm-http.js"></script>
   <script src="llm-parse.js"></script>
   <script src="llm-api.js"></script>
-  <script src="vendor/overlayscrollbars/overlayscrollbars.browser.es6.min.js"></script>
-  <script src="overlayscrollbars-init.js"></script>
   <script src="popup-render.js"></script>
   <script src="popup-core.js"></script>
   <script src="popup-capture.js"></script>

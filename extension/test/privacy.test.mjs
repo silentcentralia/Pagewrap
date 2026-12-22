@@ -18,8 +18,8 @@ async function bootOptions(env) {
   return env.window;
 }
 
-test('F46 结构：popup.html 与 sidepanel.html 都含披露层（弹层 + 四条数据说明 + 确认按钮 + 政策链接）', () => {
-  for (const f of ['popup.html', 'sidepanel.html']) {
+test('F46 结构：sidepanel.html 含披露层（弹层 + 四条数据说明 + 确认按钮 + 政策链接）', () => {
+  for (const f of ['sidepanel.html']) {
     const html = readExtFile(f);
     assert.ok(html.includes('id="privacyNotice"'), `${f} 有披露层`);
     assert.ok(html.includes('id="privacyAckBtn"'), `${f} 有确认按钮`);

@@ -99,9 +99,9 @@ test('R3 modules.json：harness 只排除清单里的文件，且不排除自有
 
 // ---- R3 补强：真实 <script src> 加载（不是拼接 eval）----
 // 拼接 eval 能跑通不代表真实页面能跑通：真实浏览器逐个文件解析，加载顺序错了、两个文件重名声明了
-// （后一个文件整块 SyntaxError 不执行）都只会在页面上静默失效。这里用 jsdom 真的去读 popup.html /
+// （后一个文件整块 SyntaxError 不执行）都只会在页面上静默失效。这里用 jsdom 真的去读
 // sidepanel.html / options.html 的 <script src>，确认命名空间与页面函数都就绪、且没有脚本加载/语法错误。
-for (const page of ['popup.html', 'sidepanel.html', 'options.html']) {
+for (const page of ['sidepanel.html', 'options.html']) {
   test(`R3 真实 <script src> 加载 ${page}：命名空间与页面脚本均就绪、无加载/语法错误`, async () => {
     const errors = [];
     const vc = new VirtualConsole();
@@ -122,7 +122,7 @@ for (const page of ['popup.html', 'sidepanel.html', 'options.html']) {
       beforeParse(window) { window.chrome = stub; },
     });
     const w = dom.window;
-    const ownFn = page === 'popup.html' ? 'renderAccountState' : page === 'sidepanel.html' ? 'resetPanelForNewTab' : 'loadLlm';
+    const ownFn = page === 'sidepanel.html' ? 'resetPanelForNewTab' : 'loadLlm';
     try {
       // 等 <script src> 读完（fromFile + resources:usable 是异步的）：等到页面自己的脚本也已求值
       for (let i = 0; i < 60 && typeof w[ownFn] !== 'function'; i++) await new Promise((r) => setTimeout(r, 25));

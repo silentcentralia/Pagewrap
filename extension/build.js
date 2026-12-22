@@ -7,6 +7,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const vm = require('vm');
 const zlib = require('zlib');
 const { execFileSync } = require('child_process');
 
@@ -70,15 +71,394 @@ function resetDir(dir) {
   ensureDir(dir);
 }
 
-function copyFile(src, dest) {
+/** 需要压缩拷贝的 content 脚本集合（仅 content 组里的非 .min.js 脚本，如 Readability.js 和 content-*.js） */
+const CONTENT_MINIFY_FILES = new Set(
+  resolveGroup('content').filter(f => f.endsWith('.js') && !f.endsWith('.min.js'))
+);
+
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  'return', 'case', 'throw', 'else', 'do', 'in', 'instanceof',
+  'typeof', 'void', 'delete', 'new', 'of', 'yield', 'await',
+  'export', 'default',
+]);
+const CONTROL_PAREN_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
+
+function isIdentStart(ch) {
+  const c = ch.charCodeAt(0);
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36 || c > 127;
+}
+
+function isIdentPart(ch) {
+  const c = ch.charCodeAt(0);
+  return isIdentStart(ch) || (c >= 48 && c <= 57);
+}
+
+/**
+ * 零依赖安全 JS 精简器（构建期仅用于 content 组非 .min.js 脚本）：
+ * 仅剥除注释、空行、行首/行尾及冗余水平空白；完整保留单双引号字符串、嵌套模板字面量
+ * (`...${...}...`)、正则字面量 (/.../flags) 以及所有 ASI 语义相关的换行。
+ * 产出后立即用 vm.Script 做语法校验，任何语法异常立即让构建失败。
+ */
+function minifyJs(source, filename = 'script.js') {
+  const src = String(source);
+  const len = src.length;
+  const out = [];
+  let i = 0;
+  let atLineStart = true;
+  let pendingSpace = false;
+  let allowRegex = true;
+  let lastWord = '';
+  let prevWasDot = false;
+  const parenStack = [];
+  const templateStack = [];
+
+  function emitCode(text) {
+    if (!atLineStart && pendingSpace) out.push(' ');
+    pendingSpace = false;
+    atLineStart = false;
+    out.push(text);
+  }
+
+  function emitNewline() {
+    if (!atLineStart) {
+      out.push('\n');
+      atLineStart = true;
+    }
+    pendingSpace = false;
+  }
+
+  // 扫描模板字面量的原始文本段（从开头的 ` 或从 ${...} 闭合的 } 之后开始）
+  function scanTemplateChunk(isStart) {
+    const start = i;
+    if (isStart) {
+      if (!atLineStart && pendingSpace) out.push(' ');
+      pendingSpace = false;
+      atLineStart = false;
+      i++; // 跳过开头的 `
+    }
+    while (i < len) {
+      const ch = src[i];
+      if (ch === '\\') {
+        i += 2;
+        continue;
+      }
+      if (ch === '`') {
+        i++;
+        out.push(src.slice(start, i));
+        atLineStart = false;
+        pendingSpace = false;
+        allowRegex = false;
+        lastWord = '';
+        prevWasDot = false;
+        return;
+      }
+      if (ch === '$' && src[i + 1] === '{') {
+        i += 2;
+        out.push(src.slice(start, i));
+        templateStack.push(0);
+        atLineStart = false;
+        pendingSpace = false;
+        allowRegex = true;
+        lastWord = '';
+        prevWasDot = false;
+        return;
+      }
+      i++;
+    }
+    out.push(src.slice(start, len));
+  }
+
+  while (i < len) {
+    const ch = src[i];
+
+    // 换行：代码模式下保留 ASI 换行、跳过空行并自然丢弃行尾空白
+    if (ch === '\n' || ch === '\r') {
+      if (ch === '\r' && src[i + 1] === '\n') i += 2;
+      else i++;
+      emitNewline();
+      continue;
+    }
+
+    // 水平空白：行首缩进直接跳过；行内折叠为至多 1 个空格
+    if (ch === ' ' || ch === '\t' || ch === '\f' || ch === '\v' || ch === '\u00a0') {
+      while (i < len && (src[i] === ' ' || src[i] === '\t' || src[i] === '\f' || src[i] === '\v' || src[i] === '\u00a0')) i++;
+      if (!atLineStart) pendingSpace = true;
+      continue;
+    }
+
+    // 单行注释 // ...
+    if (ch === '/' && src[i + 1] === '/') {
+      i += 2;
+      while (i < len && src[i] !== '\n' && src[i] !== '\r') i++;
+      continue;
+    }
+
+    // 块注释 /* ... */（含换行时按 JS 语法视为 LineTerminator，保证 ASI 等价；同行内视为空格分隔 token）
+    if (ch === '/' && src[i + 1] === '*') {
+      i += 2;
+      let hasNewline = false;
+      while (i < len) {
+        if (src[i] === '*' && src[i + 1] === '/') {
+          i += 2;
+          break;
+        }
+        if (src[i] === '\n' || src[i] === '\r') hasNewline = true;
+        i++;
+      }
+      if (hasNewline) emitNewline();
+      else if (!atLineStart) pendingSpace = true;
+      continue;
+    }
+
+    // 单引号 / 双引号字符串字面量（原样保留）
+    if (ch === '\'' || ch === '"') {
+      const quote = ch;
+      const start = i;
+      i++;
+      while (i < len) {
+        const c = src[i];
+        if (c === '\\') {
+          if (src[i + 1] === '\r' && src[i + 2] === '\n') i += 3;
+          else i += 2;
+          continue;
+        }
+        if (c === quote) {
+          i++;
+          break;
+        }
+        i++;
+      }
+      emitCode(src.slice(start, i));
+      allowRegex = false;
+      lastWord = '';
+      prevWasDot = false;
+      continue;
+    }
+
+    // 模板字面量 `...${...}...`（原样保留模板文本与换行缩进，递归处理 ${...} 内代码）
+    if (ch === '`') {
+      scanTemplateChunk(true);
+      continue;
+    }
+
+    // 正则字面量 vs 除法运算符 /
+    if (ch === '/') {
+      if (allowRegex) {
+        const start = i;
+        i++;
+        let inClass = false;
+        while (i < len) {
+          const c = src[i];
+          if (c === '\\') {
+            i += 2;
+            continue;
+          }
+          if (inClass) {
+            if (c === ']') inClass = false;
+            i++;
+            continue;
+          }
+          if (c === '[') {
+            inClass = true;
+            i++;
+            continue;
+          }
+          if (c === '/') {
+            i++;
+            break;
+          }
+          if (c === '\n' || c === '\r') break;
+          i++;
+        }
+        while (i < len && /[a-zA-Z]/.test(src[i])) i++;
+        emitCode(src.slice(start, i));
+        allowRegex = false;
+        lastWord = '';
+        prevWasDot = false;
+        continue;
+      }
+      if (src[i + 1] === '=') {
+        emitCode('/=');
+        i += 2;
+      } else {
+        emitCode('/');
+        i++;
+      }
+      allowRegex = true;
+      lastWord = '';
+      prevWasDot = false;
+      continue;
+    }
+
+    // 标识符 / 关键字
+    if (isIdentStart(ch)) {
+      const start = i;
+      i++;
+      while (i < len && isIdentPart(src[i])) i++;
+      const word = src.slice(start, i);
+      emitCode(word);
+      if (prevWasDot) {
+        allowRegex = false;
+        lastWord = '';
+      } else {
+        allowRegex = REGEX_PRECEDING_KEYWORDS.has(word);
+        lastWord = word;
+      }
+      prevWasDot = false;
+      continue;
+    }
+
+    // 数字字面量（含 0x/0b/0o、小数、科学计数法、BigInt、数字分隔符）
+    if ((ch >= '0' && ch <= '9') || (ch === '.' && i + 1 < len && src[i + 1] >= '0' && src[i + 1] <= '9')) {
+      const start = i;
+      if (ch === '0' && (src[i + 1] === 'x' || src[i + 1] === 'X' || src[i + 1] === 'b' || src[i + 1] === 'B' || src[i + 1] === 'o' || src[i + 1] === 'O')) {
+        i += 2;
+        while (i < len && /[0-9a-fA-F_n]/.test(src[i])) i++;
+      } else {
+        while (i < len && /[0-9_]/.test(src[i])) i++;
+        if (src[i] === '.') {
+          i++;
+          while (i < len && /[0-9_]/.test(src[i])) i++;
+        }
+        if (src[i] === 'e' || src[i] === 'E') {
+          i++;
+          if (src[i] === '+' || src[i] === '-') i++;
+          while (i < len && /[0-9_]/.test(src[i])) i++;
+        }
+        if (src[i] === 'n') i++;
+      }
+      emitCode(src.slice(start, i));
+      allowRegex = false;
+      lastWord = '';
+      prevWasDot = false;
+      continue;
+    }
+
+    // 括号与花括号（维护 if/while/for/with 括号栈 + 嵌套模板字面量花括号栈）
+    if (ch === '(') {
+      parenStack.push(CONTROL_PAREN_KEYWORDS.has(lastWord));
+      emitCode('(');
+      i++;
+      allowRegex = true;
+      lastWord = '';
+      prevWasDot = false;
+      continue;
+    }
+    if (ch === ')') {
+      const isControl = parenStack.length ? parenStack.pop() : false;
+      emitCode(')');
+      i++;
+      allowRegex = isControl;
+      lastWord = '';
+      prevWasDot = false;
+      continue;
+    }
+    if (ch === '{') {
+      if (templateStack.length > 0) templateStack[templateStack.length - 1]++;
+      emitCode('{');
+      i++;
+      allowRegex = true;
+      lastWord = '';
+      prevWasDot = false;
+      continue;
+    }
+    if (ch === '}') {
+      if (templateStack.length > 0) {
+        if (templateStack[templateStack.length - 1] === 0) {
+          templateStack.pop();
+          emitCode('}');
+          i++;
+          scanTemplateChunk(false);
+          continue;
+        }
+        templateStack[templateStack.length - 1]--;
+      }
+      emitCode('}');
+      i++;
+      allowRegex = true;
+      lastWord = '';
+      prevWasDot = false;
+      continue;
+    }
+    if (ch === ']') {
+      emitCode(']');
+      i++;
+      allowRegex = false;
+      lastWord = '';
+      prevWasDot = false;
+      continue;
+    }
+
+    // 展开运算符 ... vs 成员访问 .
+    if (ch === '.') {
+      if (src[i + 1] === '.' && src[i + 2] === '.') {
+        emitCode('...');
+        i += 3;
+        allowRegex = true;
+        prevWasDot = false;
+      } else {
+        emitCode('.');
+        i++;
+        allowRegex = false;
+        prevWasDot = true;
+      }
+      lastWord = '';
+      continue;
+    }
+
+    // 自增/自减 ++ / --（区别于一元/二元 + / -）
+    if ((ch === '+' && src[i + 1] === '+') || (ch === '-' && src[i + 1] === '-')) {
+      emitCode(src.slice(i, i + 2));
+      i += 2;
+      allowRegex = false;
+      lastWord = '';
+      prevWasDot = false;
+      continue;
+    }
+
+    // 其余标点/运算符
+    emitCode(ch);
+    i++;
+    allowRegex = true;
+    lastWord = '';
+    prevWasDot = false;
+  }
+
+  let result = out.join('');
+  if (result.length > 0 && !result.endsWith('\n')) result += '\n';
+
+  // 硬校验：确保精简后仍是合法 JS，任何词法缺陷立刻让构建失败
+  new vm.Script(result, { filename });
+  return result;
+}
+
+function copyFile(src, dest, stats) {
   // dest 是 outDir；src 可能含子路径（如 vendor/dompurify/purify.min.js），需先保证目标父目录存在
   const target = path.join(dest, src);
   ensureDir(path.dirname(target));
-  fs.copyFileSync(path.join(BASE_DIR, src), target);
+  const fullSrc = path.join(BASE_DIR, src);
+  if (CONTENT_MINIFY_FILES.has(src)) {
+    const raw = fs.readFileSync(fullSrc, 'utf8');
+    const minified = minifyJs(raw, src);
+    fs.writeFileSync(target, minified, 'utf8');
+    if (stats) {
+      stats.before += Buffer.byteLength(raw, 'utf8');
+      stats.after += Buffer.byteLength(minified, 'utf8');
+      stats.count += 1;
+    }
+    return;
+  }
+  fs.copyFileSync(fullSrc, target);
 }
 
 function copyAll(outDir) {
-  EXT_FILES.forEach(f => copyFile(f, outDir));
+  const stats = { before: 0, after: 0, count: 0 };
+  EXT_FILES.forEach(f => copyFile(f, outDir, stats));
+  if (stats.count > 0) {
+    const savedPct = (((stats.before - stats.after) / stats.before) * 100).toFixed(1);
+    console.log(`  内容脚本精简（${stats.count} 个文件）：${stats.before} -> ${stats.after} bytes (-${savedPct}%)`);
+  }
+  return stats;
 }
 
 /** 按清单做语法检查（init.sh 用；清单新增文件自动纳入，不再手工维护 --check 列表） */
@@ -102,9 +482,8 @@ function buildChrome() {
 }
 
 // Chrome manifest：去掉 Firefox 专属字段（sidebar_action / browser_specific_settings），其余保持原样
-// 注意：必须深拷贝——浅展开（{ ...baseManifest }）会让两个 build 共享同一个 action / permissions
-// 等嵌套对象，Firefox 分支一 delete action.default_popup，Chrome 分支跟着没了（同一进程内先跑
-// chrome 后跑 firefox 时文件已写完看不出来，但导出的函数就不再是纯函数了）。
+// 注意：必须深拷贝——浅展开（{ ...baseManifest }）会让两个 build 共享嵌套对象（action / permissions 等），
+// 导致其中一个目标的修改污染另一个目标。
 function chromeManifest() {
   const manifest = structuredClone(baseManifest);
   delete manifest.browser_specific_settings; // Chrome 不需要这个字段
@@ -113,8 +492,7 @@ function chromeManifest() {
 }
 
 // Firefox manifest：去 Chrome 专属字段与权限（side_panel / sidePanel 权限，Firefox 用 sidebar_action 侧栏），
-// 后台改 scripts 数组（Firefox 109-132 不支持 service_worker），去掉 default_popup（让点图标触发
-// action.onClicked → sidebarAction.open()），加 _execute_sidebar_action 快捷键。
+// 后台改 scripts 数组（Firefox 109-132 不支持 service_worker），加 _execute_sidebar_action 快捷键。
 // 注意：permissions 里的 Chrome 专属项必须逐个过滤——Firefox 加载时会对未知权限报
 // 「Value "sidePanel" must either...」警告（实测过）。
 const FIREFOX_STRIP_PERMISSIONS = ['offscreen', 'sidePanel'];
@@ -144,9 +522,7 @@ function firefoxManifest() {
     manifest.permissions = manifest.permissions.filter(p => !FIREFOX_STRIP_PERMISSIONS.includes(p));
   }
 
-  // Firefox 无 openPanelOnActionClick：去掉 action.default_popup，让点击图标触发 action.onClicked
-  //（background.js 里监听它调 sidebarAction.open()，实现「点图标开侧栏」）。面板脚本组仍随包分发
-  //（sidepanel.html 复用它），只是不再绑定到图标。
+  // 侧栏模式：action 不再设置 default_popup（Firefox 点图标触发 action.onClicked → sidebarAction.open()）
   if (manifest.action) {
     delete manifest.action.default_popup;
   }
@@ -313,7 +689,7 @@ function packAll() {
 
 // ---- 导出（供单测直接断言两个 manifest 的差异，不必跑构建）----
 // 只在直接执行（node build.js）时跑构建；被 require 时仅提供函数。
-module.exports = { EXT_FILES, modules, resolveGroup, assertFilesExist, checkSyntax, chromeManifest, firefoxManifest, FIREFOX_STRIP_PERMISSIONS, assertVersionSync, packAll, writeZip, collectFiles, crc32 };
+module.exports = { EXT_FILES, CONTENT_MINIFY_FILES, modules, resolveGroup, assertFilesExist, checkSyntax, minifyJs, chromeManifest, firefoxManifest, FIREFOX_STRIP_PERMISSIONS, assertVersionSync, packAll, writeZip, collectFiles, crc32 };
 
 if (require.main === module) {
   // 解析命令行参数

@@ -100,14 +100,17 @@ const CAPTURE_MODE_LABEL = { full: '完整页面', main: '主内容', selection:
 
 // 抓取按钮选中态（F33c）与它的按 tab 归属实现在 popup-core.js（applyCaptureSelection）。
 
-// 渲染 currentCapture 到面板：填预览 svg/doc（注入原站 base 防侧栏 base 污染）、开保存/摘要按钮、
-// 显示摘要栏并渲染 currentSummary（若有）。capturePage 成功与 sidepanel 切页恢复共用，保证两条路径渲染一致。
-function showCapturedContent(opts = {}) {
-  if (!window.currentCapture) return;
-  const c = window.currentCapture;
-  if (c.mode) applyCaptureSelection(c.mode); // 恢复对应抓取按钮的选中态（正常抓取与侧栏切页恢复共用）  // srcdoc iframe 的 base URL 继承侧栏页（chrome-extension://<id>/sidepanel.html）：抓取内容里的
-  // 相对链接/资源会被解析到扩展页——点 #/空/相对链接会导航进侧栏页（预览里嵌套一个侧栏），
-  // 相对图片/样式解析到扩展页 404。预览前注入页面原始 URL 为 <base>，相对资源按原站解析。
+// 清空预览 iframe，释放旧 tab 的 DOM 与解码图片（U-04）
+function clearPreviewFrame() {
+  pendingPreviewCapture = null;
+  if (!previewFrame) return;
+  previewFrame.onload = null;
+  previewFrame.removeAttribute('srcdoc');
+}
+
+// 立即渲染预览 iframe（注入原站 base 防侧栏 base 污染）
+function renderPreviewFrame(c) {
+  pendingPreviewCapture = null;
   const html = injectPreviewBase(c.html, c.url) || '';
   previewPane.style.display = 'block';
   if (html) {
@@ -115,7 +118,40 @@ function showCapturedContent(opts = {}) {
     previewFrame.onload = fitPreview;
     previewFrame.srcdoc = html;
   } else {
+    previewFrame.onload = null;
+    previewFrame.removeAttribute('srcdoc');
     previewInfo.textContent = '（无 HTML 内容）';
+  }
+}
+
+// 惰性预览落地（U-04）：由展开 #captureBody 触发，仅在仍有未渲染的当前抓取时写入 previewFrame.srcdoc
+function hydratePendingPreview() {
+  if (!pendingPreviewCapture || pendingPreviewCapture !== window.currentCapture) {
+    pendingPreviewCapture = null;
+    return false;
+  }
+  renderPreviewFrame(pendingPreviewCapture);
+  return true;
+}
+
+// 渲染 currentCapture 到面板：填预览 svg/doc（注入原站 base 防侧栏 base 污染）、开保存/摘要按钮、
+// 显示摘要栏并渲染 currentSummary（若有）。capturePage 成功与 sidepanel 切页恢复共用，保证两条路径渲染一致。
+function showCapturedContent(opts = {}) {
+  if (!window.currentCapture) return;
+  const c = window.currentCapture;
+  if (c.mode) applyCaptureSelection(c.mode); // 恢复对应抓取按钮的选中态（正常抓取与侧栏切页恢复共用）
+  // srcdoc iframe 的 base URL 继承侧栏页（chrome-extension://<id>/sidepanel.html）：抓取内容里的
+  // 相对链接/资源会被解析到扩展页——点 #/空/相对链接会导航进侧栏页（预览里嵌套一个侧栏），
+  // 相对图片/样式解析到扩展页 404。预览前注入页面原始 URL 为 <base>，相对资源按原站解析。
+  // U-04：切回已展开摘要/问答卡的 tab 时（opts.deferPreview=true）延后赋值 previewFrame.srcdoc，
+  // 等用户真正展开「网页抓取」再渲染（并立即清空旧 tab 的 iframe 释放内存）。
+  if (opts.deferPreview) {
+    clearPreviewFrame();
+    pendingPreviewCapture = c;
+    previewPane.style.display = 'block';
+    previewInfo.textContent = c.html ? '' : '（无 HTML 内容）';
+  } else {
+    renderPreviewFrame(c);
   }
   // 「保存并生成链接」顶部常驻（2026-09-20 改版）：不再随抓取才出现/禁用，点击守卫在 saveShare 内。
   // 按钮文案/禁用态与摘要/提问按钮的状态由 applyBusyDom（本 tab 的忙标记 + 有无抓取）统一推得——
@@ -213,10 +249,18 @@ function captureErrorText(e) {
 // 页面自带 <base>（如 CDN 基准）时保留原样不覆盖。只作用于预览 srcdoc，不影响保存用的 currentCapture.html。
 function injectPreviewBase(html, pageUrl) {
   if (!html || !pageUrl) return html;
+  // U-04 快路径：仅扫描文档头部（至多前 64KB，若有 </head> 则截到 </head> 之前），
+  // 避免对 48MB 内嵌图整页 HTML 做全文正则扫描。
+  const headChunk = html.slice(0, 65536);
+  const headClose = /<\/head\s*>/i.exec(headChunk);
+  const headPart = headClose ? headChunk.slice(0, headClose.index) : headChunk;
   // 页面已有带 href 的 <base>（可能是比页面 URL 更准的 CDN 基准）→ 保留原样不覆盖；
   // 无 href 的 <base target=...> 不影响 URL 解析，仍注入我们的 base。
-  if (/<base\b[^>]*\bhref\s*=/i.test(html)) return html;
-  return html.replace(/<head[^>]*>/i, (m) => m + `<base href="${esc(pageUrl)}">`);
+  if (/<base\b[^>]*\bhref\s*=/i.test(headPart)) return html;
+  const headOpen = /<head(?:\s[^>]*)?>/i.exec(headPart);
+  if (!headOpen) return html;
+  const insertAt = headOpen.index + headOpen[0].length;
+  return html.slice(0, insertAt) + `<base href="${esc(pageUrl)}">` + html.slice(insertAt);
 }
 
 // 渲染预览 —— 桌面宽结构视图（popup 阶段形式，2026-08-21 折返）。

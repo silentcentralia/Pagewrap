@@ -71,8 +71,8 @@ test('chat: SSE 流式逐 delta 回调 + 汇总全文返回 + finish_reason', as
   assert.equal(body.messages.length, 2);
 });
 
-test('chat: 端点忽略 stream 参数回整包 JSON（无 event-stream）→ 回落路径仍拿到全文', async () => {
-  // fetch mock 不带 headers/body（setup 默认 response 形）→ callLLMStream 判 noStream → chat 回落 callLLM
+test('chat: 端点忽略 stream 参数回非 SSE 响应（无 event-stream）→ 回落路径仍拿到全文', async () => {
+  // fetch mock 返回非 SSE / 非 JSON 文本头且无 body → callLLMStream 判 noStream → chat 回落 callLLM
   let calls = 0;
   const env = makeEnv({
     fetchMocks: [{
@@ -84,7 +84,7 @@ test('chat: 端点忽略 stream 参数回整包 JSON（无 event-stream）→ �
     calls++;
     return {
       ok: true, status: 200,
-      headers: { get: () => 'application/json' }, // 非 event-stream
+      headers: { get: () => (calls === 1 ? 'text/plain' : 'application/json') }, // 首请求非 event-stream
       body: undefined,
       json: async () => ({ choices: [{ message: { content: '整包回答' }, finish_reason: 'stop' }] }),
       text: async () => '',
@@ -430,18 +430,12 @@ test('问答流式期间切走 → 完成后归档回原页（archiveQaToOrigin�
 // 根因：给 #qaMessages 加了 max-height:360px + overflow-y:auto 自建了**第二个滚动容器**，
 // 违反 2026-08-20「面板是唯一滚动容器」决策——长回答被齐腰截断，且滚动条 auto-hide 让
 // 「下面还有内容」完全不可见。此测试锁住该 CSS 决策，防回归。
-test('F37 回归守卫：#qaMessages 不得自建滚动容器，且 popup/sidepanel 两 HTML 规则一致', () => {
-  const rules = ['popup.html', 'sidepanel.html'].map((f) => {
-    const rule = readExtFile2(f).match(/#qaMessages\s*\{([\s\S]*?)\}/);
-    assert.ok(rule, f + ' 能定位 #qaMessages 规则');
-    return rule[1];
-  });
-  for (let i = 0; i < rules.length; i++) {
-    const name = ['popup.html', 'sidepanel.html'][i];
-    assert.ok(!/max-height/.test(rules[i]), name + '：#qaMessages 不得设 max-height（长回答会被截断）');
-    assert.ok(!/overflow/.test(rules[i]), name + '：#qaMessages 不得设 overflow（自建滚动条 = 第二滚动容器）');
-  }
-  assert.equal(rules[0], rules[1], '两 HTML 的 #qaMessages 规则逐字一致（F28 双写契约）');
+test('F37 回归守卫：sidepanel.html 的 #qaMessages 不得自建滚动容器', () => {
+  const f = 'sidepanel.html';
+  const rule = readExtFile2(f).match(/#qaMessages\s*\{([\s\S]*?)\}/);
+  assert.ok(rule, f + ' 能定位 #qaMessages 规则');
+  assert.ok(!/max-height/.test(rule[1]), f + '：#qaMessages 不得设 max-height（长回答会被截断）');
+  assert.ok(!/overflow/.test(rule[1]), f + '：#qaMessages 不得设 overflow（自建滚动条 = 第二滚动容器）');
 });
 
 // F38（2026-09-18）：opencode 端点要求 x-opencode-session 稳定到「一条会话」——
@@ -584,7 +578,7 @@ test('「新对话」后提问进入新对话，且【只带新对话的上下�
 });
 
 test('问答 section 位于网页抓取卡片（含预览）之后；输入区并入 #qaSection（底部问答舱）', () => {
-  for (const f of ['popup.html', 'sidepanel.html']) {
+  for (const f of ['sidepanel.html']) {
     const html = readExtFile2(f);
     const capture = html.indexOf('id="captureSection"');
     const preview = html.indexOf('id="previewPane"');
@@ -609,7 +603,7 @@ test('底部几何（2026-09-25）：输入坞靠纯 CSS 沉底，无 applyQaGeo
   assert.equal(typeof win.applyQaGeometry, 'undefined', 'applyQaGeometry 已删除（沉底不再需要 JS 几何计算）');
   assert.equal(win.getComputedStyle(container).paddingBottom, '0px', '.container 无固定底部留白');
   // 沉底由 #qaSection{margin-top:auto} 承担（它是 .container flex 列里唯一的弹性留白吸收者）
-  const pinRule = readExtFile2('popup.html').match(/#qaSection\s*\{[\s\S]*?\}/);
+  const pinRule = readExtFile2('sidepanel.html').match(/#qaSection\s*\{[\s\S]*?\}/);
   assert.ok(pinRule && /margin-top:\s*auto/.test(pinRule[0]), '问答卡 margin-top:auto → 内容不满一屏时被推到最底');
   markQaCaptured(win);
   assert.equal(bar.style.display, 'none', '抓取后空底栏仍隐藏（只承载历史遗留的占位）');
@@ -724,25 +718,22 @@ test('底部问答舱：收起态提问自动展开 #qaBody（新轮次可见）
   assert.ok(body.classList.contains('expanded'), '收起态提问后自动展开');
 });
 
-test('底部问答舱：两 HTML 的 #qaCompose 为卡内输入区（14px 对齐、透明底、无自绘边框），逐字一致（F28 双写契约）', () => {
-  const css = ['popup.html', 'sidepanel.html'].map((f) => {
-    const html = readExtFile2(f);
-    const m = html.match(/#qaCompose\s*\{[\s\S]*?\}/);
-    assert.ok(m, f + ' 存在 #qaCompose 样式规则');
-    assert.ok(m[0].includes('padding: 4px 14px 14px'), f + '：左右 14px 与卡片内容基准（.acc-static-inner/.acc-body）对齐');
-    assert.ok(m[0].includes('background: transparent'), f + '：透明底（卡片底兜底，与历史区一体）');
-    assert.ok(!m[0].includes('position:'), f + '：不再自绘沉底定位（沉底由整卡的 #qaSection{margin-top:auto} 承担）');
-    assert.ok(!m[0].includes('border-top'), f + '：不再自带边框（否则把「历史｜输入」这块舱体切成两半）');
-    assert.ok(!m[0].includes('box-shadow'), f + '：不再自带投影');
-    assert.equal(html.includes('qa-compose-head'), false, f + '：坞头部（重复的「网页问答」小标题那行）已移除');
-    assert.equal(html.includes('qa-compose-title'), false, f + '：坞小标题样式已移除');
-    return m[0];
-  });
-  assert.equal(css[0], css[1], '两 HTML 的 #qaCompose 规则逐字一致');
+test('底部问答舱：sidepanel.html 的 #qaCompose 为卡内输入区（14px 对齐、透明底、无自绘边框）', () => {
+  const f = 'sidepanel.html';
+  const html = readExtFile2(f);
+  const m = html.match(/#qaCompose\s*\{[\s\S]*?\}/);
+  assert.ok(m, f + ' 存在 #qaCompose 样式规则');
+  assert.ok(m[0].includes('padding: 4px 14px 14px'), f + '：左右 14px 与卡片内容基准（.acc-static-inner/.acc-body）对齐');
+  assert.ok(m[0].includes('background: transparent'), f + '：透明底（卡片底兜底，与历史区一体）');
+  assert.ok(!m[0].includes('position:'), f + '：不再自绘沉底定位（沉底由整卡的 #qaSection{margin-top:auto} 承担）');
+  assert.ok(!m[0].includes('border-top'), f + '：不再自带边框（否则把「历史｜输入」这块舱体切成两半）');
+  assert.ok(!m[0].includes('box-shadow'), f + '：不再自带投影');
+  assert.equal(html.includes('qa-compose-head'), false, f + '：坞头部（重复的「网页问答」小标题那行）已移除');
+  assert.equal(html.includes('qa-compose-title'), false, f + '：坞小标题样式已移除');
 });
 
 test('底部问答舱：卡片保持 .section 默认外观（只加 margin-top:auto 沉底），无合体态残留', () => {
-  for (const f of ['popup.html', 'sidepanel.html']) {
+  for (const f of ['sidepanel.html']) {
     const html = readExtFile2(f);
     const sec = html.match(/\.section\s*\{[\s\S]*?\}/);
     assert.ok(sec, f + ' 存在 .section 基础规则');

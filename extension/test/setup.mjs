@@ -69,17 +69,17 @@ export function loadGroup(env, name) {
 /**
  * 构造一个测试环境。
  * @param {object} opts
- * @param {string} opts.htmlText — 构造 DOM 的 HTML（默认读真实 popup.html）
+ * @param {string} opts.htmlText — 构造 DOM 的 HTML（默认读真实 sidepanel.html）
  * @param {object} opts.storage — chrome.storage.local 初始内容（Map）
  * @param {object} opts.runtimeSendResponse — chrome.runtime.sendMessage 注入的同步返回
  * @param {Array} opts.fetchMocks — [{match:(url,init)=>bool, response:{ok,status,json:object}}]
  */
 export function makeEnv(opts = {}) {
-  const htmlText = opts.htmlText !== undefined ? opts.htmlText : readExtFile('popup.html');
+  const htmlText = opts.htmlText !== undefined ? opts.htmlText : readExtFile('sidepanel.html');
 
   const dom = new JSDOM(htmlText, {
     runScripts: 'dangerously',
-    url: 'https://extension.test/popup.html',
+    url: 'https://extension.test/sidepanel.html',
     pretendToBeVisual: true,
   });
   const { window } = dom;
@@ -151,7 +151,12 @@ export function makeEnv(opts = {}) {
       create: opts.onTabsCreate
         ? (obj) => { opts.onTabsCreate(obj); }
         : () => {},
-      query: async () => [{ id: opts.activeTabId ?? 1, title: opts.activeTabTitle ?? 'Page Title', url: opts.activeTabUrl }],
+      query: async () => [{
+        id: opts.activeTabId ?? 1,
+        title: opts.activeTabTitle ?? 'Page Title',
+        url: opts.activeTabUrl,
+        ...(opts.activeWindowId !== undefined ? { windowId: opts.activeWindowId } : {}),
+      }],
       sendMessage: async () => ({ success: true, data: { title: 't', content: 'c' } }),
       onActivated: { addListener(fn) { onActivatedListeners.push(fn); } },
       onUpdated: { addListener(fn) { onUpdatedListeners.push(fn); } },

@@ -24,7 +24,7 @@ pagewrap/
 │   ├── manifest.json # Base extension manifest
 │   ├── modules.json  # Script loading and build manifest
 │   ├── build.js      # Build & packaging script (outputs to extension/dist/)
-│   ├── vendor/       # Bundled third-party libraries (Readability, DOMPurify, OverlayScrollbars)
+│   ├── vendor/       # Bundled third-party libraries (Readability, DOMPurify)
 │   └── test/         # Extension unit tests
 ├── worker/           # Cloudflare Worker backend
 │   ├── src/          # Routing, auth, sharing, admin API, page rendering, and utilities

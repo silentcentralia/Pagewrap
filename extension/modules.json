@@ -34,11 +34,9 @@
       ]
     },
     "popup": {
-      "comment": "popup.html / sidepanel.html 共用的页面脚本组 = llm 库 + 滚动条 vendor + 页面逻辑",
+      "comment": "侧栏核心面板脚本组 = llm 库 + 页面逻辑（sidepanel 组继承它；单测 harness 也可单独加载不带 sidepanel.js）",
       "extends": "llm",
       "files": [
-        "vendor/overlayscrollbars/overlayscrollbars.browser.es6.min.js",
-        "overlayscrollbars-init.js",
         "popup-render.js",
         "popup-core.js",
         "popup-capture.js",
@@ -64,18 +62,14 @@
     }
   },
   "pages": {
-    "popup.html": "popup",
     "sidepanel.html": "sidepanel",
     "options.html": "options"
   },
-  "styles": [
-    "vendor/overlayscrollbars/overlayscrollbars.min.css"
-  ],
+  "styles": [],
   "harness": {
-    "comment": "jsdom 单测 harness 的排除项（仅影响测试加载，不影响随包内容）：vendor/ 前缀（jsdom 无对应全局）、overlayscrollbars-init.js（调用 vendor 的 OverlayScrollbarsGlobal）",
+    "comment": "jsdom 单测 harness 的排除项（仅影响测试加载，不影响随包内容）：vendor/ 前缀（jsdom 无对应全局）",
     "exclude": [
-      "vendor/",
-      "overlayscrollbars-init.js"
+      "vendor/"
     ]
   }
 }

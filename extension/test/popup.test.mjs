@@ -269,8 +269,8 @@ test('F33c 回归：标题栏与账户条吸顶共用 --strip-h，滚动时无�
 });
 
 // ---- 2026-09-25 用户反馈三项：顶栏高度留白 / 生成摘要抓取后上色 / 每 tab 折叠状态记忆 ----
-test('顶栏高度：--strip-h=46px（45px 不够放 30px 按钮 + 上下 8px），两 HTML 逐字一致 + 吸顶耦合不变', async () => {
-  for (const f of ['popup.html', 'sidepanel.html']) {
+test('顶栏高度：--strip-h=46px（45px 不够放 30px 按钮 + 上下 8px）+ 吸顶耦合不变', async () => {
+  for (const f of ['sidepanel.html']) {
     const html = readExtFile(f);
     assert.ok(/--strip-h:\s*46px/.test(html), f + '：--strip-h = 46px');
   }
@@ -285,7 +285,7 @@ test('顶栏高度：--strip-h=46px（45px 不够放 30px 按钮 + 上下 8px）
 });
 
 test('「生成摘要」空闲时可用且呈品牌浅绿底，生成中/抓取中禁用回透明底', async () => {
-  for (const f of ['popup.html', 'sidepanel.html']) {
+  for (const f of ['sidepanel.html']) {
     const html = readExtFile(f);
     const m = html.match(/#summaryBtn:not\(:disabled\)\s*\{[\s\S]*?\}/);
     assert.ok(m, f + ' 存在 #summaryBtn:not(:disabled) 规则');
@@ -780,11 +780,7 @@ test("P5b 未抓取且未配置 LLM 时点生成摘要 → 立即提示先配置
   assert.equal(fetchCalled2, false, "自动抓取失败后不调 LLM");
 });
 
-test("面板多平台快捷切换：单配置隐藏、≥2 配置显示且一键切换生效", async () => {
-  const envSingle = makeEnv({ storage: { llm: LLM_CFG } });
-  const winSingle = await bootPopup(envSingle);
-  assert.equal(winSingle.document.getElementById("llmProfileBar").style.display, "none", "单配置时隐藏快捷切换栏");
-
+test("侧栏已移除模型切换下拉框（仅设置页切换），但 refreshPanelLlmUi 仍同步当前配置与问答联网按钮", async () => {
   const multi = {
     activeProfileId: "p1",
     profiles: [
@@ -795,19 +791,13 @@ test("面板多平台快捷切换：单配置隐藏、≥2 配置显示且一键
   };
   const envMulti = makeEnv({ storage: { llm: multi } });
   const winMulti = await bootPopup(envMulti);
-  const bar = winMulti.document.getElementById("llmProfileBar");
-  const sel = winMulti.document.getElementById("panelLlmSelect");
-  assert.equal(bar.style.display, "flex", "多配置时显示快捷切换栏");
-  assert.equal(sel.options.length, 2);
-  assert.equal(sel.value, "p1");
+  assert.equal(winMulti.document.getElementById("llmProfileBar"), null, "侧栏不再渲染模型下拉容器 #llmProfileBar");
+  assert.equal(winMulti.document.getElementById("panelLlmSelect"), null, "侧栏不再渲染模型下拉框 #panelLlmSelect");
   assert.equal(winMulti.document.getElementById("qaWebSearchBtn").classList.contains("on"), false, "初始 OpenAI 配置默认不联网");
 
-  sel.value = "p2";
-  sel.dispatchEvent(new envMulti.window.Event("change", { bubbles: true }));
-  await new Promise((r) => setTimeout(r, 20));
-  const saved = envMulti.storageMap.get("llm");
-  assert.equal(saved.activeProfileId, "p2", "切换后写入 activeProfileId");
-  assert.equal(saved.apiBase, "https://api.deepseek.com", "顶层镜像同步更新为 DeepSeek");
+  // 模拟设置页切换当前平台后，侧栏通过 refreshPanelLlmUi 同步联网默认态
+  await winMulti.LLMClient.setActiveProfile("p2");
+  await winMulti.refreshPanelLlmUi();
   assert.equal(winMulti.document.getElementById("qaWebSearchBtn").classList.contains("on"), true, "切到默认开启联网的 DeepSeek 后问答联网按钮同步亮起");
 });
 
@@ -1097,8 +1087,8 @@ test('TO3 抓取/摘要控件区常驻显示（折叠且已有内容时不隐藏
   assert.equal(doc.getElementById('summarySection').classList.contains('has-content'), true, '有内容 → has-content=true');
   win.setFrameCollapsible(doc.getElementById('summaryHeader'), false);
   assert.equal(doc.getElementById('summarySection').classList.contains('has-content'), false, '内容清空 → has-content=false');
-  // 两 HTML 均不得有「折叠时隐藏 .acc-static」规则（防止回退到 F55 隐藏控件区）
-  for (const f of ['popup.html', 'sidepanel.html']) {
+  // sidepanel.html 不得有「折叠时隐藏 .acc-static」规则（防止回退到 F55 隐藏控件区）
+  for (const f of ['sidepanel.html']) {
     const css = readExtFile(f).match(/<style>([\s\S]*?)<\/style>/)[1].replace(/\s+/g, ' ');
     assert.equal(/\.acc-header\.collapsed\s*\+\s*\.acc-static/.test(css), false, `${f} 不得在折叠时隐藏 .acc-static`);
     assert.equal(/acc-static-host/.test(css), false, `${f} 不残留 .acc-static-host 隐藏规则`);
@@ -1135,7 +1125,7 @@ test('TO1 状态徽章结构：三个 frame 的状态都在自己标题栏内，
 });
 
 test('TO1b 状态区 CSS：标题吃剩余空间 + 取消定宽右对齐 + 箭头用 visibility 占位 + 旧 Toast/状态栏已删', () => {
-  for (const f of ['popup.html', 'sidepanel.html']) {
+  for (const f of ['sidepanel.html']) {
     const css = readExtFile(f).match(/<style>([\s\S]*?)<\/style>/)[1].replace(/\s+/g, ' ');
     const pick = (re) => { const m = css.match(re); assert.ok(m, `${f} 缺少规则：${re}`); return m[0]; };
     assert.ok(/flex:\s*1 1 auto/.test(pick(/\.acc-title \{[^}]*\}/)), `${f}：.acc-title 吃掉剩余空间（把徽章/取消/箭头推到右侧）`);
@@ -1223,14 +1213,12 @@ test("D5 网络/连接失败分类：Failed to fetch → 提示无法与页面�
   assert.equal(win.captureErrorText({ message: 'boom' }), '抓取失败: boom');
 });
 
-test("D6 SYNC popup/sidepanel 同步：状态/失败详情/结果链接按钮 id 两 HTML 都有", () => {
-  const popup = readExtFile('popup.html');
+test("D6 sidepanel.html：状态/失败详情/结果链接按钮 id 均就绪", () => {
   const side = readExtFile('sidepanel.html');
   const ids = ['captureStatus', 'captureStatusText', 'captureCancelBtn', 'captureProgress', 'captureProgressText', 'captureProgressHistory',
     'summaryStatus', 'summaryStatusText', 'summaryCancelBtn', 'summaryProgress', 'summaryProgressText', 'summaryHistory',
     'resultLink', 'shareUrl', 'copyLink'];
   for (const id of ids) {
-    assert.ok(popup.includes(`id="${id}"`), `popup.html 应有 #${id}`);
     assert.ok(side.includes(`id="${id}"`), `sidepanel.html 应有 #${id}`);
   }
 });
@@ -1458,42 +1446,38 @@ test('FLIP 动画：按「切换前后卡片高度差」起一段 height 过渡�
   assert.equal(section.style.cssText, '', '重复收尾不会清掉别的动画的内联样式');
 });
 
-test('A7 尺寸/滚动模型（两 HTML 同步）：容器 flex 列 + 展开态 frame 吃剩余空间 + 仅内容体滚', () => {
-  const rules = [];
-  for (const f of ['popup.html', 'sidepanel.html']) {
-    const html = readExtFile(f);
-    const css = html.match(/<style>([\s\S]*?)<\/style>/)[1].replace(/\s+/g, ' ');
-    const pick = (re) => { const m = css.match(re); assert.ok(m, f + ' 缺少规则：' + re); return m[0]; };
-    // 展开的 frame 是 flex:1 1 auto + 兜底 min-height；头部/控件区 flex:0 0 auto（永不收缩）；内容体自己滚
-    const open = pick(/\.section\.accordion:has\(> \.acc-body\.expanded\) \{[^}]*\}/);
-    assert.ok(/display:\s*flex/.test(open) && /flex:\s*1 1 auto/.test(open) && /min-height:\s*300px/.test(open),
-      f + '：展开态 frame = flex 列且吃掉剩余空间（含兜底地板：保 ≥110px 可用内容区）');
-    // 回归守卫（2026-09-23 修复轮，用户实测「展开后的 frame 上方有一条空白」）：展开态 section
-    // 绝不能是滚动容器——否则 .acc-header 的 sticky top:var(--strip-h) 改为相对它定位，而它永不滚
-    // → 标题栏被永久下推 38px（上方一条空白带、标题压住下方控件区）。
-    assert.ok(!/overflow[^;]*hidden/.test(open),
-      f + '：展开态 frame 不得设 overflow:hidden（会把 section 变成 scrollport，钉坏 sticky 标题）');
-    const keepH = pick(/\.section\.accordion:has\(> \.acc-body\.expanded\) > :not\(\.acc-body\) \{[^}]*\}/);
-    assert.ok(/flex:\s*0 0 auto/.test(keepH), f + '：头部与控件区永不收缩（其他 frame/控件永远可见）');
-    const scrollBox = pick(/\.section\.accordion:has\(> \.acc-body\.expanded\) > \.acc-body\.expanded \{[^}]*\}/);
-    assert.ok(/flex:\s*1 1 auto/.test(scrollBox) && /min-height:\s*0/.test(scrollBox) && /overflow-y:\s*auto/.test(scrollBox),
-      f + '：只有展开 frame 的内容体是滚动容器');
-    const collapsed = pick(/\.section\.accordion \{[^}]*\}/);
-    assert.ok(/flex:\s*0 0 auto/.test(collapsed), f + '：收起态 frame 自然高度不收缩');
-    const box = pick(/\.container \{[^}]*\}/);
-    assert.ok(/display:\s*flex/.test(box) && /flex-direction:\s*column/.test(box) && /overflow-y:\s*auto/.test(box) && /box-sizing:\s*border-box/.test(box),
-      f + '：容器是 flex 列 + 兜底滚动');
-    assert.ok(!/transition:[^;}]*max-height/.test(css), f + '：不再用 max-height 过渡动画（与 flex 算出的高度打架）');
-    rules.push({ open, keepH, scrollBox, collapsed, box });
-  }
-  for (const k of ['open', 'keepH', 'scrollBox', 'collapsed']) {
-    assert.equal(rules[0][k], rules[1][k], '两 HTML 的 ' + k + ' 规则逐字一致');
-  }
-  // 容器高度来源有意不同（popup 自适应 + 600px 封顶；侧栏钉死窗口高）——两页各自钉住
-  assert.ok(/max-height:\s*600px/.test(rules[0].box) && !/height:\s*100%/.test(rules[0].box), 'popup：随内容自适应，仅以浏览器弹窗上限 600px 封顶');
-  assert.ok(/height:\s*100%/.test(rules[1].box), '侧栏：高度钉死为窗口高（展开态才能真正填满）');
-  assert.ok(/html, body \{ height: 100%; \}/.test(readExtFile('sidepanel.html')), '侧栏 html/body 钉死 100%');
-  assert.ok(/\n    body \{[^}]*overflow:\s*hidden/.test(readExtFile('sidepanel.html')), '侧栏 body 不再整体滚动');
+test('A7 尺寸/滚动模型（sidepanel.html）：容器 flex 列 + 展开态 frame 吃剩余空间 + 仅内容体滚 + scrollbar-gutter:stable + 无 OverlayScrollbars', () => {
+  const f = 'sidepanel.html';
+  const html = readExtFile(f);
+  const css = html.match(/<style>([\s\S]*?)<\/style>/)[1].replace(/\s+/g, ' ');
+  const pick = (re) => { const m = css.match(re); assert.ok(m, f + ' 缺少规则：' + re); return m[0]; };
+  // 展开的 frame 是 flex:1 1 auto + 兜底 min-height；头部/控件区 flex:0 0 auto（永不收缩）；内容体自己滚
+  const open = pick(/\.section\.accordion:has\(> \.acc-body\.expanded\) \{[^}]*\}/);
+  assert.ok(/display:\s*flex/.test(open) && /flex:\s*1 1 auto/.test(open) && /min-height:\s*300px/.test(open),
+    f + '：展开态 frame = flex 列且吃掉剩余空间（含兜底地板：保 ≥110px 可用内容区）');
+  // 回归守卫（2026-09-23 修复轮，用户实测「展开后的 frame 上方有一条空白」）：展开态 section
+  // 绝不能是滚动容器——否则 .acc-header 的 sticky top:var(--strip-h) 改为相对它定位，而它永不滚
+  // → 标题栏被永久下推 38px（上方一条空白带、标题压住下方控件区）。
+  assert.ok(!/overflow[^;]*hidden/.test(open),
+    f + '：展开态 frame 不得设 overflow:hidden（会把 section 变成 scrollport，钉坏 sticky 标题）');
+  const keepH = pick(/\.section\.accordion:has\(> \.acc-body\.expanded\) > :not\(\.acc-body\) \{[^}]*\}/);
+  assert.ok(/flex:\s*0 0 auto/.test(keepH), f + '：头部与控件区永不收缩（其他 frame/控件永远可见）');
+  const scrollBox = pick(/\.section\.accordion:has\(> \.acc-body\.expanded\) > \.acc-body\.expanded \{[^}]*\}/);
+  assert.ok(/flex:\s*1 1 auto/.test(scrollBox) && /min-height:\s*0/.test(scrollBox) && /overflow-y:\s*auto/.test(scrollBox),
+    f + '：只有展开 frame 的内容体是滚动容器');
+  const bodyExpanded = pick(/\.acc-body\.expanded \{[^}]*\}/);
+  assert.ok(/scrollbar-gutter:\s*stable/.test(bodyExpanded), f + '：.acc-body.expanded 设 scrollbar-gutter: stable 防滚动条显隐抖动');
+  const collapsed = pick(/\.section\.accordion \{[^}]*\}/);
+  assert.ok(/flex:\s*0 0 auto/.test(collapsed), f + '：收起态 frame 自然高度不收缩');
+  const box = pick(/\.container \{[^}]*\}/);
+  assert.ok(/display:\s*flex/.test(box) && /flex-direction:\s*column/.test(box) && /overflow-y:\s*auto/.test(box) && /box-sizing:\s*border-box/.test(box),
+    f + '：容器是 flex 列 + 兜底滚动');
+  assert.ok(!/transition:[^;}]*max-height/.test(css), f + '：不再用 max-height 过渡动画（与 flex 算出的高度打架）');
+  assert.ok(/height:\s*100%/.test(box), '侧栏：高度钉死为窗口高（展开态才能真正填满）');
+  assert.ok(/html, body \{ height: 100%; \}/.test(html), '侧栏 html/body 钉死 100%');
+  assert.ok(/\n    body \{[^}]*overflow:\s*hidden/.test(html), '侧栏 body 不再整体滚动');
+  assert.equal(html.includes('overlayscrollbars'), false, 'sidepanel.html 不残留 OverlayScrollbars 引用');
+  assert.equal(css.includes('.os-scrollbar'), false, 'sidepanel.html 不残留 .os-scrollbar 样式');
 });
 
 // ---- 网页预览并入「网页抓取」卡片（2026-09-21）：抓取后直接在抓取按钮下方显示；整卡可折叠；版本 footer 移除 ----
@@ -1548,8 +1532,8 @@ test('G3 可折叠的只有「抓取的网页」：抓取后折叠只收起 #cap
   assert.equal(body.classList.contains('expanded'), true, '收起态 + 有内容 → 点标题栏切回来');
 });
 
-test('G4 版本号 footer 已移除：popup 与 sidepanel 均无 .footer 与「版本」字样', () => {
-  for (const f of ['popup.html', 'sidepanel.html']) {
+test('G4 版本号 footer 已移除：sidepanel.html 无 .footer 与「版本」字样', () => {
+  for (const f of ['sidepanel.html']) {
     const html = readExtFile(f);
     assert.equal(html.includes('class="footer"'), false, `${f} 无版本 footer 容器`);
     assert.equal(html.includes('.footer'), false, `${f} 无 footer（含分隔线）样式残留`);
@@ -1589,15 +1573,13 @@ test('S6 showCapturedContent 无摘要：渲染预览/开按钮，但摘要字�
   assert.equal(win.document.getElementById("summaryFields").innerHTML, "", "未摘要时摘要字段留空");
 });
 
-// ---- F28 约束守卫：popup.html 与 sidepanel.html 保持同 DOM id + 同样单一滚动结构 ----
-test('SYNC popup/sidepanel 同 id：Accordion id 两 HTML 都有；折叠/滚动保证两页同步', async () => {
-  const popupHtml = readExtFile('popup.html');
+// ---- F28 约束守卫：sidepanel.html DOM id + 单一滚动结构 ----
+test('SYNC sidepanel.html 同 id 与折叠/滚动守卫', async () => {
   const sidepanelHtml = readExtFile('sidepanel.html');
   for (const id of ['summaryHeader', 'summaryBody', 'captureHeader', 'captureBody', 'previewPane']) {
-    assert.ok(popupHtml.includes('id="' + id + '"'), `popup.html 含 #${id}`);
     assert.ok(sidepanelHtml.includes('id="' + id + '"'), `sidepanel.html 含 #${id}`);
   }
-  for (const [name, html] of [['popup', popupHtml], ['sidepanel', sidepanelHtml]]) {
+  for (const [name, html] of [['sidepanel', sidepanelHtml]]) {
     // 滚动模型（2026-09-23 二轮）：只有「展开 frame 的内容体」是滚动容器，且只在外滚 overflow-y:auto
     assert.ok(/\.container \{[^}]*overflow-y:\s*auto/.test(html), `${name} 容器只作兜底滚动`);
     assert.ok(!/overflow:\s*(auto|scroll)\s*;/.test(html.replace(/\.container \{[^}]*\}/, '')),
@@ -1605,53 +1587,50 @@ test('SYNC popup/sidepanel 同 id：Accordion id 两 HTML 都有；折叠/滚动
     assert.ok(!/max-height:240px/.test(html), `${name} 无 summaryFields 240px 内滚上限`);
     assert.ok(!/max-height:150px/.test(html), `${name} 无 summaryHistory 150px 内滚上限`);
     assert.ok(!/height:280px/.test(html), `${name} 无 previewWrap 280px 内滚区域`);
-    // 可读性 + 折叠保证必须两 HTML 同步
+    // 可读性 + 折叠保证
     assert.ok(/id="summaryFields"[^>]*font-size:14px/.test(html), `${name} 摘要字体 14px`);
     assert.ok(/\.acc-body[^{]*\{[\s\S]*?visibility\s*:\s*hidden/.test(html), `${name} 折叠态 visibility:hidden（不出现折叠残留）`);
     assert.ok(/\.acc-body\.expanded\s*\{[\s\S]*?visibility\s*:\s*visible/.test(html), `${name} 展开态 visibility:visible`);
   }
 });
 
-test('A6 结构（两 HTML 同步）：标题栏 → 不可折叠控件区 → 折叠内容体；两 HTML 逐字一致', async () => {
-  const statics = [];
-  for (const f of ['popup.html', 'sidepanel.html']) {
-    const env = makeEnv({ htmlText: readExtFile(f) });
-    const win = await bootPopup(env);
-    const doc = win.document;
-    const captureStatic = doc.querySelector('#captureSection .acc-static');
-    const summaryStatic = doc.querySelector('#summarySection .acc-static');
-    const captureBody = doc.getElementById('captureBody');
-    const summaryBody = doc.getElementById('summaryBody');
-    const qaBody = doc.getElementById('qaBody');
-    // 抓取：抓取方式在不可折叠区；折叠体内只有预览（「包含图片」已移入设置页，2026-09-23）
-    assert.ok(captureStatic && captureStatic.contains(doc.getElementById('captureFull')) && captureStatic.contains(doc.getElementById('captureMain'))
-      && captureStatic.contains(doc.getElementById('captureSelection')),
-      f + '：抓取方式都在不可折叠区（.acc-static）');
-    assert.equal(captureBody.contains(doc.querySelector('.capture-options')), false, f + '：折叠体内无抓取按钮');
-    assert.ok(captureBody.contains(doc.getElementById('previewPane')), f + '：抓取折叠体 = 抓取的网页（预览）');
-    // 摘要：字段选择与生成按钮在不可折叠区；折叠体内只有摘要正文
-    assert.ok(summaryStatic && summaryStatic.contains(doc.getElementById('summaryBtn')) && summaryStatic.contains(doc.getElementById('fieldQuick')),
-      f + '：字段选择与生成摘要在不可折叠区（.acc-static）');
-    assert.equal(summaryBody.contains(doc.getElementById('summaryBtn')), false, f + '：折叠体内无生成按钮');
-    assert.ok(summaryBody.contains(doc.getElementById('summaryFields')), f + '：摘要折叠体 = 生成的摘要');
-    // 问答：输入区在折叠体外（与 F37 合并改造一致）
-    assert.equal(qaBody.contains(doc.getElementById('qaCompose')), false, f + '：问答输入区在折叠体外');
-    // 文档序：标题栏 → 不可折叠区 → 折叠体
-    for (const [header, stat, body] of [[doc.getElementById('captureHeader'), captureStatic, captureBody],
-                                        [doc.getElementById('summaryHeader'), summaryStatic, summaryBody]]) {
-      assert.ok(header.compareDocumentPosition(stat) & 4, f + '：控件区在标题栏之后');
-      assert.ok(stat.compareDocumentPosition(body) & 4, f + '：折叠体在控件区之后');
-    }
-    // 三个 frame 都不带内联 display:none（常显）
-    for (const id of ['captureSection', 'summarySection', 'qaSection']) {
-      assert.notEqual(doc.getElementById(id).style.display, 'none', f + '：' + id + ' 常显');
-    }
-    statics.push(win.document.querySelector('style').textContent.replace(/\s+/g, ' '));
+test('A6 结构（sidepanel.html）：标题栏 → 不可折叠控件区 → 折叠内容体', async () => {
+  const f = 'sidepanel.html';
+  const env = makeEnv({ htmlText: readExtFile(f) });
+  const win = await bootPopup(env);
+  const doc = win.document;
+  const captureStatic = doc.querySelector('#captureSection .acc-static');
+  const summaryStatic = doc.querySelector('#summarySection .acc-static');
+  const captureBody = doc.getElementById('captureBody');
+  const summaryBody = doc.getElementById('summaryBody');
+  const qaBody = doc.getElementById('qaBody');
+  // 抓取：抓取方式在不可折叠区；折叠体内只有预览（「包含图片」已移入设置页，2026-09-23）
+  assert.ok(captureStatic && captureStatic.contains(doc.getElementById('captureFull')) && captureStatic.contains(doc.getElementById('captureMain'))
+    && captureStatic.contains(doc.getElementById('captureSelection')),
+    f + '：抓取方式都在不可折叠区（.acc-static）');
+  assert.equal(captureBody.contains(doc.querySelector('.capture-options')), false, f + '：折叠体内无抓取按钮');
+  assert.ok(captureBody.contains(doc.getElementById('previewPane')), f + '：抓取折叠体 = 抓取的网页（预览）');
+  // 摘要：字段选择与生成按钮在不可折叠区；折叠体内只有摘要正文
+  assert.ok(summaryStatic && summaryStatic.contains(doc.getElementById('summaryBtn')) && summaryStatic.contains(doc.getElementById('fieldQuick')),
+    f + '：字段选择与生成摘要在不可折叠区（.acc-static）');
+  assert.equal(summaryBody.contains(doc.getElementById('summaryBtn')), false, f + '：折叠体内无生成按钮');
+  assert.ok(summaryBody.contains(doc.getElementById('summaryFields')), f + '：摘要折叠体 = 生成的摘要');
+  // 问答：输入区在折叠体外（与 F37 合并改造一致）
+  assert.equal(qaBody.contains(doc.getElementById('qaCompose')), false, f + '：问答输入区在折叠体外');
+  // 文档序：标题栏 → 不可折叠区 → 折叠体
+  for (const [header, stat, body] of [[doc.getElementById('captureHeader'), captureStatic, captureBody],
+                                      [doc.getElementById('summaryHeader'), summaryStatic, summaryBody]]) {
+    assert.ok(header.compareDocumentPosition(stat) & 4, f + '：控件区在标题栏之后');
+    assert.ok(stat.compareDocumentPosition(body) & 4, f + '：折叠体在控件区之后');
   }
-  // 两 HTML 的设计令牌/新规则逐字一致（F28 双写契约）：.acc-static 与折叠体去顶内边距
-  const grab = (css, re) => { const m = css.match(re); assert.ok(m, 'CSS 规则存在：' + re); return m[0]; };
-  const pick = (css) => [grab(css, /\.acc-static\s*\{[^}]*\}/), grab(css, /#captureBody\.expanded, #summaryBody\.expanded\s*\{[^}]*\}/), grab(css, /#previewPane\s*\{[^}]*\}/)].join('|');
-  assert.equal(pick(statics[0]), pick(statics[1]), '两 HTML 的单开手风琴相关 CSS 逐字一致');
+  // 三个 frame 都不带内联 display:none（常显）
+  for (const id of ['captureSection', 'summarySection', 'qaSection']) {
+    assert.notEqual(doc.getElementById(id).style.display, 'none', f + '：' + id + ' 常显');
+  }
+  const css = win.document.querySelector('style').textContent.replace(/\s+/g, ' ');
+  for (const re of [/\.acc-static\s*\{[^}]*\}/, /#captureBody\.expanded, #summaryBody\.expanded\s*\{[^}]*\}/, /#previewPane\s*\{[^}]*\}/]) {
+    assert.ok(re.test(css), 'CSS 规则存在：' + re);
+  }
 });
 
 test('A4 折叠保证不可见：.acc-body 折叠态 visibility:hidden、展开态 visibility:visible（杜绝折叠后仍见顶部残留）', async () => {

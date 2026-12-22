@@ -364,3 +364,155 @@ test('F58 点击「生成摘要」后摘要卡是展开项：生成中/完成后
   assert.match(win.document.getElementById('summaryFields').innerHTML, /SUMMARY-A/, '正文显示摘要');
   assert.doesNotMatch(win.document.getElementById('summaryFields').innerHTML, /正在生成摘要/, '占位已被摘要替换');
 });
+
+// ---- U-01：entryBytes 不序列化 qa.sceneCapture + 单条超大抓取不自我逐出 ----
+
+test('U-01 entryBytes 不计入 sceneCapture，且 ensureQa 将 sceneCapture 定义为不可枚举', async () => {
+  const env = makeEnv({ htmlText: readExtFile('sidepanel.html'), activeTabId: 1 });
+  const win = await bootSidepanel(env);
+
+  const bigHtml = 'x'.repeat(25 * 1024 * 1024); // 25MB
+  const bigCapture = { html: bigHtml, text: 'hello', title: 'Big', url: 'https://big.test/', mode: 'full' };
+  win.currentCapture = bigCapture;
+
+  // 1) ensureQa() 产出的 qa.sceneCapture 必须不可枚举（纵深防御，避免 JSON.stringify 误序列化）
+  const qa = win.ensureQa();
+  assert.equal(qa.sceneCapture, bigCapture, 'sceneCapture 引用仍可读写');
+  const desc = Object.getOwnPropertyDescriptor(qa, 'sceneCapture');
+  assert.equal(desc && desc.enumerable, false, 'sceneCapture 设为不可枚举');
+  assert.ok(!JSON.stringify(qa).includes('xxxxx'), 'JSON.stringify(qa) 不包含大抓取内容');
+
+  // 2) 即使 qa 对象上的 sceneCapture 是可枚举的普通属性，entryBytes 也绝不序列化它，只加总 q/a 长度
+  const plainQa = {
+    sceneCapture: bigCapture,
+    conversations: [{ sessionId: 's1', turns: [{ q: '问1', a: '答123' }] }],
+    activeIndex: 0,
+  };
+  const bytes = win.entryBytes({ capture: bigCapture, summary: null, qa: plainQa, fieldSel: null, accordion: null });
+  const expected = bigHtml.length + 'hello'.length + '问1'.length + '答123'.length;
+  assert.equal(bytes, expected, 'entryBytes 仅计入一次 capture + qa 各轮 q/a 长度（不双倍计量 sceneCapture）');
+});
+
+test('U-01 >20MB 抓取（乃至 >40MB 单条）带 QA 存入缓存不自我逐出', async () => {
+  const env = makeEnv({ htmlText: readExtFile('sidepanel.html'), activeTabId: 1 });
+  const win = await bootSidepanel(env);
+
+  // 25MB capture + QA：旧实现双倍计成 50MB > 40MB 直接自杀逐出
+  const cap25 = { html: 'a'.repeat(25 * 1024 * 1024), text: 't', title: 'Big25', url: 'https://b25.test/', mode: 'full' };
+  win.currentCapture = cap25;
+  const qa = win.ensureQa();
+  qa.conversations.push({ sessionId: 's', turns: [{ q: 'q', a: 'a', include: true }] });
+  win.cacheTab(1, cap25.url);
+  assert.equal(win.tabCacheSize(), 1, '25MB 抓取 + QA 存入后保留在缓存中');
+  assert.equal(win.tabCacheEntry(1).capture, cap25, 'tab1 缓存条目未被自我逐出');
+
+  // 即使单条本身 45MB > 40MB 预算，作为唯一条目也绝不自我逐出（tabCache.size > 1 守卫）
+  const cap45 = { html: 'b'.repeat(45 * 1024 * 1024), text: 't', title: 'Big45', url: 'https://b45.test/', mode: 'full' };
+  win.currentCapture = cap45;
+  win.currentQa = null;
+  win.cacheTab(2, cap45.url);
+  assert.equal(win.tabCacheSize(), 1, '旧条目 tab1 被逐出，新写入的超预算单条 tab2 不自我逐出');
+  assert.equal(win.tabCacheEntry(1), null, '旧条目 tab1 已被逐出释放内存');
+  assert.equal(win.tabCacheEntry(2).capture, cap45, '新写入的 45MB 唯一条目 tab2 必须保留');
+});
+
+// ---- U-04：srcdoc 清空 / windowId 过滤 / 惰性预览加载 / 零双重 FLIP / injectPreviewBase 快路径 ----
+
+test('U-04 resetPanelForNewTab 清空 previewFrame.onload 与 srcdoc 属性', async () => {
+  const env = makeEnv({ htmlText: readExtFile('sidepanel.html'), activeTabId: 1 });
+  const win = await bootSidepanel(env);
+  markCaptured(win);
+  const pf = win.document.getElementById('previewFrame');
+  assert.ok(pf.hasAttribute('srcdoc') && pf.srcdoc.length > 0, '抓取后 iframe 已载入 srcdoc');
+  assert.equal(typeof pf.onload, 'function', '抓取后挂载了 onload');
+
+  await fireActivated(env, 2); // 切到无缓存 tab → resetPanelForNewTab
+  assert.equal(pf.onload, null, '切到无缓存 tab 后清空 previewFrame.onload');
+  assert.equal(pf.hasAttribute('srcdoc'), false, '切到无缓存 tab 后移除 previewFrame srcdoc 属性释放 iframe DOM');
+});
+
+test('U-04 initTabSync 仅响应当前窗口的 onActivated，忽略其他窗口事件；closedTabIds 有上限', async () => {
+  const env = makeEnv({ htmlText: readExtFile('sidepanel.html'), activeTabId: 1, activeWindowId: 100 });
+  const win = await bootSidepanel(env);
+  markCaptured(win);
+  const cap1 = win.currentCapture;
+
+  // 其他窗口（windowId=200）的 tab 激活事件 → 忽略，不影响当前侧栏状态
+  env.onActivatedListeners[0]({ tabId: 99, windowId: 200 });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(win.currentCapture, cap1, '忽略其他窗口的 onActivated，不清空当前窗口侧栏');
+
+  // 同一窗口（windowId=100）的 tab 激活事件 → 正常切换
+  env.onActivatedListeners[0]({ tabId: 2, windowId: 100 });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(win.currentCapture, null, '同窗口 onActivated 正常切换清空');
+
+  // closedTabIds 超过 500 时淘汰最旧条目：先关 1000..1505（506 个），最旧的 1000 被淘汰后允许再次建缓存
+  for (let id = 1000; id <= 1505; id++) env.onRemovedListeners[0](id);
+  win.currentCapture = cap1;
+  win.cacheTab(1505, cap1.url);
+  assert.equal(win.tabCacheEntry(1505), null, '最近关闭的 tab 仍被拦截不建缓存');
+  win.cacheTab(1000, cap1.url);
+  assert.notEqual(win.tabCacheEntry(1000), null, '超 500 上限后最旧的已关闭 tabId 已被淘汰');
+});
+
+test('U-04 切回非抓取卡（如摘要卡）时惰性加载 previewFrame.srcdoc，且切 tab 零 FLIP 动画', async () => {
+  const env = makeEnv({ htmlText: readExtFile('sidepanel.html'), activeTabId: 1 });
+  const win = await bootSidepanel(env);
+
+  // tab1：抓取并切到摘要卡展开
+  markCaptured(win);
+  win.setAccordion(win.document.getElementById('summaryHeader'), win.document.getElementById('summaryBody'), true);
+  assert.equal(win.currentExpandedFrameId(), 'summaryHeader');
+
+  // 切到无缓存 tab2（清空 srcdoc）
+  await fireActivated(env, 2);
+  const pf = win.document.getElementById('previewFrame');
+  assert.equal(pf.hasAttribute('srcdoc'), false, 'tab2 无 srcdoc');
+
+  // 给 Element.prototype.animate 装探针，确认切回 tab1 时零 FLIP 动画（autoExpand:false + animate:false）
+  const animCalls = [];
+  win.Element.prototype.animate = function (...args) {
+    animCalls.push(this.id);
+    return { cancel() {}, onfinish: null, oncancel: null };
+  };
+  for (const id of ['captureSection', 'summarySection', 'qaSection']) {
+    win.document.getElementById(id).getBoundingClientRect = () => ({ height: 300 });
+  }
+
+  // 切回 tab1：恢复的是摘要卡 → 不立即赋 previewFrame.srcdoc，也不触发任何 FLIP 动画
+  await fireActivated(env, 1);
+  assert.equal(win.currentExpandedFrameId(), 'summaryHeader', '切回 tab1 恢复摘要卡展开');
+  assert.equal(pf.hasAttribute('srcdoc'), false, '恢复非抓取卡时不立即赋值 previewFrame.srcdoc（惰性加载）');
+  assert.equal(animCalls.length, 0, '切 tab 恢复瞬时完成，不触发任何 FLIP 动画');
+
+  // 展开「网页抓取」卡片时，才按需写入 previewFrame.srcdoc
+  win.expandFrame(win.document.getElementById('captureHeader'));
+  assert.equal(win.currentExpandedFrameId(), 'captureHeader', '已展开抓取卡');
+  assert.equal(pf.hasAttribute('srcdoc'), true, '展开抓取卡时按需水合 previewFrame.srcdoc');
+  assert.match(pf.srcdoc, /<p>x<\/p>/, '水合后的 srcdoc 含抓取 HTML');
+});
+
+test('U-04 injectPreviewBase 快路径：仅检查头部（</head> 之前或前 64KB），忽略 body 中的 <base>', async () => {
+  const env = makeEnv({ htmlText: readExtFile('sidepanel.html'), activeTabId: 1 });
+  const win = await bootSidepanel(env);
+
+  // 1) <head> 无 <base> → 注入 <base href="...">
+  const normal = '<!doctype html><html><head><title>T</title></head><body><p>hi</p></body></html>';
+  const out1 = win.injectPreviewBase(normal, 'https://a.test/post/1');
+  assert.ok(out1.includes('<head><base href="https://a.test/post/1"><title>T</title></head>'), '在 <head> 后注入 <base>');
+
+  // 2) <head> 已有 <base href=...> → 原样保留
+  const withBase = '<html><head><base href="https://cdn.test/"><title>T</title></head><body></body></html>';
+  assert.equal(win.injectPreviewBase(withBase, 'https://a.test/'), withBase, '<head> 已有 <base href> 不覆盖');
+
+  // 3) <base href=...> 出现在 </head> 之后的 body 文本里（如示例代码）→ 不误判，仍正常注入
+  const bodyBase = '<html><head><title>T</title></head><body><pre><base href="https://fake.test/"></pre></body></html>';
+  const out3 = win.injectPreviewBase(bodyBase, 'https://a.test/');
+  assert.ok(out3.includes('<head><base href="https://a.test/"><title>T</title></head>'), '仅查 </head> 之前，不被 body 中的 <base> 误导');
+
+  // 4) 超大文档（>1MB 且无 <head> 或大 body）快路径不扫描全文
+  const hugeBody = '<html><head></head><body>' + 'a'.repeat(2 * 1024 * 1024) + '<base href="https://tail.test/"></body></html>';
+  const out4 = win.injectPreviewBase(hugeBody, 'https://a.test/');
+  assert.ok(out4.startsWith('<html><head><base href="https://a.test/"></head><body>'), '大文档头部快路径注入成功');
+});

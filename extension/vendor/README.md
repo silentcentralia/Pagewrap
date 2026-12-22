@@ -8,6 +8,5 @@
 |------|------------|------|
 | `readability/Readability.js` | Mozilla Readability (自 `ref/readability-main`) | Apache-2.0 |
 | `dompurify/purify.min.js` | `dompurify@3.4.14` (jsDelivr) | Apache-2.0 / MPL-2.0 双许可 |
-| `overlayscrollbars/overlayscrollbars.browser.es6.min.js`、`overlayscrollbars.min.css` | `overlayscrollbars@2.16.0` (KingSora) | MIT |
 
 许可头均已随文件保留在各自文件顶部；更新时同步替换本表版本号。
