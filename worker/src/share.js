@@ -16,6 +16,13 @@ import {
   tlDrBlock
 } from "./util.js";
 import { isMultiUserEnabled, requireUser, requireWriteAccess } from "./auth.js";
+import {
+  extractAssetKeysFromHtml,
+  createAssetScanningTransform,
+  createAssetScanningStream,
+  recordShareAssets,
+  cleanupShareAssets
+} from "./assets.js";
 
 // JSON 路径（/api/share）保持 5MB——JSON.parse 大 body 逼近免费套餐 10ms CPU 墙
 const MAX_JSON_HTML_BYTES = 5 * 1024 * 1024;
@@ -152,6 +159,7 @@ export async function handleShare(request, env) {
       await env.DB.prepare(
         "INSERT INTO shares (short_id, user_id, title, url, created_at, summary, summary_json, meta, r2_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
       ).bind(shortId, userId, title, sourceUrl, createdAt, summaryText, summaryJsonStr, metaStr, shortId).run();
+      await recordShareAssets(env, shortId, extractAssetKeysFromHtml(wrappedHtml));
     }
 
     // 构建分享链接（内容域隔离 F43：配置 CONTENT_HOST 时指向内容域）
@@ -204,11 +212,31 @@ export async function handleUpload(request, env) {
       const sourceUrl = (formData.get("url") || "").substring(0, 500);
       const meta = safeParseMeta(formData.get("meta"));
       const summaryJson = safeParseJson(formData.get("summaryJson"));
-      await env.SHARE_BUCKET.put(shortId, file.stream(), {
-        httpMetadata: { contentType: "text/html" },
-        customMetadata: { title, wrapped: "1", createdAt, sourceUrl }
-      });
-      if (isMultiUserEnabled(env)) {
+      const multiUser = isMultiUserEnabled(env);
+      const assetKeys = new Set();
+      if (multiUser && file.size > 0) {
+        if (typeof FixedLengthStream === "function" && Number.isInteger(file.size)) {
+          const fls = new FixedLengthStream(file.size);
+          const scanTransform = createAssetScanningTransform(assetKeys);
+          const pipePromise = file.stream().pipeThrough(scanTransform).pipeTo(fls.writable);
+          const putPromise = env.SHARE_BUCKET.put(shortId, fls.readable, {
+            httpMetadata: { contentType: "text/html" },
+            customMetadata: { title, wrapped: "1", createdAt, sourceUrl }
+          });
+          await Promise.all([putPromise, pipePromise]);
+        } else {
+          await env.SHARE_BUCKET.put(shortId, createAssetScanningStream(file.stream(), assetKeys), {
+            httpMetadata: { contentType: "text/html" },
+            customMetadata: { title, wrapped: "1", createdAt, sourceUrl }
+          });
+        }
+      } else {
+        await env.SHARE_BUCKET.put(shortId, file.stream(), {
+          httpMetadata: { contentType: "text/html" },
+          customMetadata: { title, wrapped: "1", createdAt, sourceUrl }
+        });
+      }
+      if (multiUser) {
         const first = summaryJson?.fields ? Object.values(summaryJson.fields)[0] : undefined;
         const summaryText = first != null
           ? (typeof first === "string" ? first : JSON.stringify(first)).slice(0, 200)
@@ -219,6 +247,7 @@ export async function handleUpload(request, env) {
           summaryJson ? JSON.stringify(summaryJson) : null,
           Object.keys(meta).length ? JSON.stringify(meta) : null,
           shortId).run();
+        await recordShareAssets(env, shortId, Array.from(assetKeys));
       }
     } else {
       // 非 wrapped：写入时一次性完成消毒（wrapHtmlContent 入口调 neutralizeExecutableSurface）、
@@ -270,6 +299,7 @@ export async function handleUpload(request, env) {
           Object.keys(meta).length ? JSON.stringify(meta) : null,
           shortId
         ).run();
+        await recordShareAssets(env, shortId, extractAssetKeysFromHtml(wrappedHtml));
       }
     }
 
@@ -312,6 +342,7 @@ export async function handleDeleteMyShare(request, env, shortId) {
   const row = await env.DB.prepare("SELECT user_id, r2_key FROM shares WHERE short_id = ?").bind(shortId).first();
   if (!row) return jsonResponse({ error: "分享不存在" }, 404);
   if (row.user_id !== gate.user.id) return jsonResponse({ error: "无权删除他人的分享" }, 403);
+  await cleanupShareAssets(env, shortId);
   await env.DB.prepare("DELETE FROM shares WHERE short_id = ?").bind(shortId).run();
   await env.SHARE_BUCKET.delete(row.r2_key);
   return jsonResponse({ success: true });

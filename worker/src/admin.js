@@ -1,5 +1,6 @@
 // worker/src/admin.js
-import { isMultiUserEnabled, requireAdmin } from "./auth.js";
+import { isMultiUserEnabled, requireAdmin, invalidateUserTokenCache } from "./auth.js";
+import { cleanupShareAssets } from "./assets.js";
 import { jsonResponse } from "./util.js";
 
 export async function handleAdminUsers(request, env) {
@@ -34,11 +35,13 @@ export async function handleAdminUserAction(request, env, userId, action) {
   } else if (action === "disable") {
     await env.DB.prepare("UPDATE users SET status = 'disabled' WHERE id = ?").bind(userId).run();
     await env.DB.prepare("DELETE FROM sessions WHERE user_id = ?").bind(userId).run();
+    invalidateUserTokenCache(env, target.id);
   } else if (action === "delete") {
     // 分享内容保留为无主（user_id 置 NULL），不删 R2——admin 可在分享管理里再删
     await env.DB.prepare("UPDATE shares SET user_id = NULL WHERE user_id = ?").bind(userId).run();
     await env.DB.prepare("DELETE FROM sessions WHERE user_id = ?").bind(userId).run();
     await env.DB.prepare("DELETE FROM users WHERE id = ?").bind(userId).run();
+    invalidateUserTokenCache(env, target.id);
   } else {
     return jsonResponse({ error: "未知操作" }, 400);
   }
@@ -68,6 +71,7 @@ export async function handleAdminDeleteShare(request, env, shortId) {
   if (!gate.ok) return gate.response;
   const row = await env.DB.prepare("SELECT r2_key FROM shares WHERE short_id = ?").bind(shortId).first();
   if (!row) return jsonResponse({ error: "分享不存在" }, 404);
+  await cleanupShareAssets(env, shortId);
   await env.DB.prepare("DELETE FROM shares WHERE short_id = ?").bind(shortId).run();
   await env.SHARE_BUCKET.delete(row.r2_key);
   return jsonResponse({ success: true });

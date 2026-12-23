@@ -38,6 +38,41 @@ export async function requireWriteAccess(request, env) {
 const PBKDF2_ITERATIONS = 100000;
 const MAX_PASSWORD_LENGTH = 128;
 
+// Isolate 级短 TTL 会话令牌缓存：消除多图上传时每张图重复打 D1 JOIN；
+// 按 env.DB 实例隔离（WeakMap），独立测试与 GC 自动回收互不串扰。
+export const TOKEN_CACHE_TTL_MS = 30_000;
+export const TOKEN_CACHE_MAX_ENTRIES = 200;
+const tokenCacheByDb = new WeakMap();
+
+function getDbTokenCache(env, create = false) {
+  const db = env && env.DB;
+  if (!db || (typeof db !== "object" && typeof db !== "function")) return null;
+  let cache = tokenCacheByDb.get(db);
+  if (!cache && create) {
+    cache = new Map();
+    tokenCacheByDb.set(db, cache);
+  }
+  return cache || null;
+}
+
+export function invalidateTokenCache(env, tokenHash) {
+  if (!tokenHash) return;
+  const cache = getDbTokenCache(env, false);
+  if (cache) cache.delete(tokenHash);
+}
+
+export function invalidateUserTokenCache(env, userId) {
+  if (userId == null) return;
+  const cache = getDbTokenCache(env, false);
+  if (!cache) return;
+  const targetId = String(userId);
+  for (const [tokenHash, entry] of cache) {
+    if (String(entry.user.id) === targetId) {
+      cache.delete(tokenHash);
+    }
+  }
+}
+
 // 登录防爆破：默认 15 分钟窗口内同一维度最多 5 次失败（env 可覆盖）
 export const LOGIN_MAX_ATTEMPTS = 5;
 export const LOGIN_WINDOW_MS = 15 * 60 * 1000;
@@ -177,11 +212,49 @@ export async function lookupUserByToken(request, env) {
   const m = (request.headers.get("Authorization") || "").match(/^Bearer (.+)$/);
   if (!m) return null;
   const tokenHash = await sha256Hex(m[1]);
-  return env.DB.prepare(
-    `SELECT u.id, u.username, u.role, u.status FROM sessions s
+  const now = Date.now();
+  const cache = getDbTokenCache(env, true);
+  if (cache) {
+    const cached = cache.get(tokenHash);
+    if (cached) {
+      if (now < cached.cachedUntil) {
+        return { ...cached.user };
+      }
+      cache.delete(tokenHash);
+    }
+  }
+
+  const row = await env.DB.prepare(
+    `SELECT u.id, u.username, u.role, u.status, s.expires_at FROM sessions s
      JOIN users u ON u.id = s.user_id
      WHERE s.token_hash = ? AND s.expires_at > ?`
-  ).bind(tokenHash, new Date().toISOString()).first();
+  ).bind(tokenHash, new Date(now).toISOString()).first();
+  if (!row) return null;
+
+  const user = {
+    id: row.id,
+    username: row.username,
+    role: row.role,
+    status: row.status
+  };
+
+  if (cache && user.status === "approved") {
+    const expMs = row.expires_at ? Date.parse(row.expires_at) : NaN;
+    const cachedUntil = Number.isFinite(expMs)
+      ? Math.min(now + TOKEN_CACHE_TTL_MS, expMs)
+      : now + TOKEN_CACHE_TTL_MS;
+    if (cachedUntil > now) {
+      if (cache.has(tokenHash)) {
+        cache.delete(tokenHash);
+      } else if (cache.size >= TOKEN_CACHE_MAX_ENTRIES) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey !== undefined) cache.delete(oldestKey);
+      }
+      cache.set(tokenHash, { user, cachedUntil });
+    }
+  }
+
+  return { ...user };
 }
 
 export async function requireUser(request, env) {
@@ -260,6 +333,7 @@ export async function handleLogout(request, env) {
   if (m) {
     const tokenHash = await sha256Hex(m[1]);
     await env.DB.prepare("DELETE FROM sessions WHERE token_hash = ?").bind(tokenHash).run();
+    invalidateTokenCache(env, tokenHash);
   }
   return jsonResponse({ success: true });
 }
