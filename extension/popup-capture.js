@@ -27,6 +27,7 @@ async function capturePage(mode, opts = {}) {
   applyCaptureSelection(mode, ownerTabId); // 点击即显示该抓取方式的选中态
   startCaptureProgress(mode, ownerTabId); // 重置并显示抓取进度区（内容 script 会分阶段上报）
 
+  let progressPort = null;
   try {
     // 向 content script 发送消息
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -39,6 +40,23 @@ async function capturePage(mode, opts = {}) {
       return null;
     }
     setCaptureTabId(ownerTabId, tab.id); // 「取消」向这个 tab 的 content script 发 captureAbort（按 tab 归属）
+
+    // X-02：优先建立单次 captureProgress Port 接收进度，避免每张图片经 runtime.sendMessage 广播唤醒后台 SW
+    const slotTabId = ownerTabId != null ? ownerTabId : panelSlotTabId(tab.id);
+    if (typeof chrome.tabs.connect === 'function') {
+      try {
+        progressPort = chrome.tabs.connect(tab.id, { name: 'captureProgress' });
+        if (progressPort && progressPort.onMessage && typeof progressPort.onMessage.addListener === 'function') {
+          progressPort.onMessage.addListener((msg) => {
+            if (msg && msg.action === 'captureProgress') {
+              handleCaptureProgress(msg.stage, msg.detail || {}, slotTabId);
+            }
+          });
+        }
+      } catch (_) {
+        progressPort = null;
+      }
+    }
 
     // 发送抓取请求
     // includeImages：full 模式恒 true（自包含必须内嵌图片）；main/selection 跟随设置页「抓取设置 → 包含图片」
@@ -92,6 +110,10 @@ async function capturePage(mode, opts = {}) {
     setCaptureTabId(ownerTabId, null);
     return null;
   } finally {
+    if (progressPort) {
+      try { progressPort.disconnect(); } catch (_) { /* tab 可能已关闭或内容脚本已断开 */ }
+      progressPort = null;
+    }
     setTabBusy('capture', ownerTabId, false);
   }
 }

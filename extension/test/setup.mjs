@@ -87,8 +87,9 @@ export function makeEnv(opts = {}) {
 
   // chrome.storage.local mock（in-memory）
   const storageMap = new Map(opts.storage ? Object.entries(opts.storage) : []);
-  // onInstalled 监听器捕获：测试可触发 background.js 的 install 处理器（验证存储默认值）
+  // onInstalled / onStartup 监听器捕获：测试可触发 background.js 的安装与启动处理器
   const onInstalledListeners = [];
+  const onStartupListeners = [];
   // contextMenus.onClicked 监听器捕获：测试可触发 background.js 右键菜单 capture（验证 mode 分支）
   const contextMenuClickListeners = [];
   // contextMenus.create 记录 + removeAll 调用计数：验证「每次 onInstalled 先清再建」（防 duplicate id）
@@ -133,6 +134,7 @@ export function makeEnv(opts = {}) {
     runtime: {
       onMessage: { addListener(fn) { runtimeListeners.push(fn); } },
       onInstalled: { addListener(fn) { onInstalledListeners.push(fn); } },
+      onStartup: { addListener(fn) { onStartupListeners.push(fn); } },
       // popup 侧 sendMessage → 返回注入的响应；background 侧不调 sendMessage
       sendMessage(message) {
         if (opts.onSendMessage) opts.onSendMessage(message);
@@ -204,7 +206,7 @@ export function makeEnv(opts = {}) {
   Object.defineProperty(window, 'fetch', { value: window.fetch, configurable: true });
 
   // 顶层引用 document/window 时，需要这些在 vm 作用域可见
-  return { dom, window, chrome, storageMap, fetchCalls, htmlText, onInstalledListeners, contextMenuClickListeners, contextMenuCreated, contextMenuRemoveAll, notificationsCreated, onActivatedListeners, onUpdatedListeners, onRemovedListeners, runtimeListeners, storageChangedListeners };
+  return { dom, window, chrome, storageMap, fetchCalls, htmlText, onInstalledListeners, onStartupListeners, contextMenuClickListeners, contextMenuCreated, contextMenuRemoveAll, notificationsCreated, onActivatedListeners, onUpdatedListeners, onRemovedListeners, runtimeListeners, storageChangedListeners };
 }
 
 /**

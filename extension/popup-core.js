@@ -54,10 +54,6 @@ var currentQa = null;         // { sceneCapture, conversations: [{ sessionId, tu
 var qaAbortCtrl = null;       // 用户「取消」：外部 AbortController（传给 LLMClient.chat 的 opts.signal，中断流）
 
 var qaStreaming = false;      // 一轮问答进行中（提问/流式接收，期间输入与发送禁用）
-
-var qaFlushTimerId = null;    // 流式渲染节流定时器（delta 高频到达，Markdown 重渲染限频）
-
-var qaStreamRef = null;       // { conv, turn } 正在流式写入的轮次——可能不属于当前活动对话（多对话模型）
 // 轮次上限（2026-09-16 用户裁定）：多轮每问都带全文历史，token 随轮次线性涨，封顶防失控
 
 // 轮次上限（2026-09-16 用户裁定）：多轮每问都带全文历史，token 随轮次线性涨，封顶防失控
@@ -277,6 +273,7 @@ function newPanelUiState() {
     summaryLlmMs: 0,     // 该 tab 最近一次摘要的 LLM 用时（并发生成时不能共享一个全局值）
     summaryPendingCapture: null, // 正在生成摘要的那份抓取对象（场景令牌）：摘要卡在生成期间也按「可展开」处理（F58）
     qaWebSearch: null,   // 该 tab 的联网搜索覆盖态：null = 跟随当前 LLM 配置默认，boolean = 本页覆盖
+    qaStream: null,      // U-08 per-tab 问答流式状态（{conv,turn,el,frozenEl,tailEl,frozenEnd,frozenCount,lastFlushMs,timerId,rafId}）
   };
 }
 
@@ -333,6 +330,17 @@ function panelUiOf(tabId) {
   return st;
 }
 
+/** 取消某个槽位在途的问答流式渲染定时器/rAF（切 tab 或关闭 tab 时调用） */
+function cancelQaStreamTimers(ui) {
+  const ref = ui && ui.qaStream;
+  if (!ref) return;
+  if (ref.timerId != null) { clearTimeout(ref.timerId); ref.timerId = null; }
+  if (ref.rafId != null) {
+    if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(ref.rafId);
+    ref.rafId = null;
+  }
+}
+
 /** 停掉某个 tab 槽位的全部计时器（逐出/关闭前先停，否则还在跑的 ticker 会把槽位重新建回来） */
 function stopProgTickersFor(tabId) {
   const ui = panelUiTabs.get(panelUiKey(tabId));
@@ -341,6 +349,7 @@ function stopProgTickersFor(tabId) {
     const st = ui.progs[kind];
     if (st.timerId != null) { clearInterval(st.timerId); st.timerId = null; }
   }
+  cancelQaStreamTimers(ui);
 }
 
 /** 丢弃某个 tab 的 UI 状态槽位（关闭标签页/内容被逐出时调用）
@@ -348,6 +357,8 @@ function stopProgTickersFor(tabId) {
  *  这由 PANEL_UI_MAX_TABS 兑底限制，且它永不会被渲染（panelShows 为假）。 */
 function dropPanelUiState(tabId) {
   stopProgTickersFor(tabId);
+  const ui = panelUiTabs.get(panelUiKey(tabId));
+  if (ui) ui.qaStream = null;
   panelUiTabs.delete(panelUiKey(tabId));
 }
 
@@ -394,15 +405,29 @@ function renderBadgeDom(kind, tabId) {
   dom.text.textContent = b.text;
 }
 
+function renderProgCancelDom(kind, tabId) {
+  const dom = PROG_DOM[kind];
+  if (!dom.cancel) return;
+  const st = panelUiOf(tabId).progs[kind];
+  dom.cancel.style.display = st.cancelVisible ? '' : 'none';
+  dom.cancel.disabled = st.cancelDisabled;
+  dom.cancel.textContent = st.cancelText;
+}
+
 function renderProgHistory(kind, tabId) {
   const dom = PROG_DOM[kind];
   if (!dom.history) return;
-  dom.history.innerHTML = '';
-  for (const line of panelUiOf(tabId).progs[kind].history) {
+  const ui = panelUiOf(tabId);
+  // U-05：失败详情盒隐藏时绝不构建或改动 history DOM，仅在 detailsVisible[kind] 为 true 时用 DocumentFragment 一次性渲染
+  if (!ui.detailsVisible[kind]) return;
+  const frag = document.createDocumentFragment();
+  for (const line of ui.progs[kind].history) {
     const div = document.createElement('div');
     div.textContent = line;
-    dom.history.appendChild(div);
+    frag.appendChild(div);
   }
+  dom.history.textContent = '';
+  dom.history.appendChild(frag);
   dom.history.scrollTop = dom.history.scrollHeight;
 }
 
@@ -410,13 +435,9 @@ function renderProgDom(kind, tabId) {
   const dom = PROG_DOM[kind];
   const ui = panelUiOf(tabId);
   const st = ui.progs[kind];
-  if (dom.cancel) { // 「取消」固定在标题栏最右一列，只在任务进行中显示
-    dom.cancel.style.display = st.cancelVisible ? '' : 'none';
-    dom.cancel.disabled = st.cancelDisabled;
-    dom.cancel.textContent = st.cancelText;
-  }
+  renderProgCancelDom(kind, tabId); // 「取消」固定在标题栏最右一列，只在任务进行中显示
   if (dom.detail) dom.detail.style.display = ui.detailsVisible[kind] ? 'block' : 'none';
-  renderProgHistory(kind, tabId);
+  if (ui.detailsVisible[kind]) renderProgHistory(kind, tabId);
   if (st.running) { dom.text.textContent = st.liveText; startProgTicker(kind, tabId); }
 }
 
@@ -444,6 +465,7 @@ function stopAllProgTickers() {
       const st = ui.progs[kind];
       if (st.timerId != null) { clearInterval(st.timerId); st.timerId = null; }
     }
+    cancelQaStreamTimers(ui);
   }
 }
 
@@ -475,7 +497,11 @@ function progBegin(kind, tabId = panelTabId) {
   st.cancelDisabled = false;
   st.cancelText = '取消';
   ui.detailsVisible[kind] = false;
-  if (panelShows(tabId)) { renderProgDom(kind, tabId); }
+  if (panelShows(tabId)) {
+    renderProgCancelDom(kind, tabId);
+    const dom = PROG_DOM[kind];
+    if (dom.detail) dom.detail.style.display = 'none';
+  }
 }
 
 /** 详细状态 + 等待时间直接写进状态徽章（不再单独进度盒）；计时器只在展示中的 tab 上起一次 */
@@ -488,14 +514,24 @@ function progShow(kind, text, tabId = panelTabId) {
   ui.badges[kind] = { text, type: 'loading', title: ui.badges[kind] ? ui.badges[kind].title : '' };
   if (!panelShows(tabId)) return;
   renderBadgeDom(kind, tabId);
-  renderProgDom(kind, tabId); // 「取消」可见 + 计时器（文本 = liveText，±「已等待 Ns」由 100ms 后的首次 tick 写入）
+  renderProgCancelDom(kind, tabId);
+  PROG_DOM[kind].text.textContent = st.liveText;
+  startProgTicker(kind, tabId); // 仅更新状态/取消/计时，不触碰 history DOM（U-05）
 }
 
-/** 追加一行到本次任务历史（含时间戳），自动滚到底部（仅失败详情盒展示时可见） */
+/** 追加一行到本次任务历史（含时间戳），自动滚到底部（仅失败详情盒展示时才增量写入 DOM） */
 function progAppend(kind, text, tabId = panelTabId) {
-  const st = panelUiOf(tabId).progs[kind];
-  st.history.push('[' + new Date().toLocaleTimeString() + '] ' + text);
-  if (panelShows(tabId)) renderProgHistory(kind, tabId);
+  const ui = panelUiOf(tabId);
+  const line = '[' + new Date().toLocaleTimeString() + '] ' + text;
+  ui.progs[kind].history.push(line);
+  // U-05：隐藏态不操作 DOM；已展开态只 O(1) 追加单行 div，避免清空重建整表
+  if (!panelShows(tabId) || !ui.detailsVisible[kind]) return;
+  const dom = PROG_DOM[kind];
+  if (!dom.history) return;
+  const div = document.createElement('div');
+  div.textContent = line;
+  dom.history.appendChild(div);
+  dom.history.scrollTop = dom.history.scrollHeight;
 }
 
 /** 任务结束：停计时、隐藏取消；成功态隐藏失败详情盒，失败态（opts.failed）展示（阶段日志） */
@@ -520,7 +556,7 @@ function setCancelBusy(kind, busy, tabId = panelTabId) {
   const st = panelUiOf(tabId).progs[kind];
   st.cancelDisabled = !!busy;
   st.cancelText = busy ? '取消中…' : '取消';
-  if (panelShows(tabId)) renderProgDom(kind, tabId);
+  if (panelShows(tabId)) renderProgCancelDom(kind, tabId);
 }
 
 /** 进行中任务的忙标记（驱动按钮禁用态；切 tab 时不互相污染） */

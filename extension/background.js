@@ -7,13 +7,12 @@
 // 与 popup-core.js / options.js 的 DEFAULT_SERVER_URL 同源字面量（跨文件守卫测试盯着；F51 前在 popup.js）。
 const DEFAULT_SERVER_URL = 'https://account.example.com';
 
-// 配置缓存
-let configCache = null;
-
-// Chrome 侧栏：点击工具栏图标直接打开侧栏（替代 popup）。service worker 可能被回收，
-// 每次唤醒（模块顶层执行）都要重设该行为（Firefox 无 chrome.sidePanel，此处静默跳过）。
-if (typeof chrome.sidePanel !== 'undefined' && chrome.sidePanel && chrome.sidePanel.setPanelBehavior) {
-  chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
+// Chrome 侧栏：点击工具栏图标直接打开侧栏（替代 popup）。
+// U-09：setPanelBehavior 是持久化状态，仅在 onInstalled / onStartup 设置，避免每次 SW 冷启动都发 IPC。
+function ensureSidePanelBehavior() {
+  if (typeof chrome.sidePanel !== 'undefined' && chrome.sidePanel && chrome.sidePanel.setPanelBehavior) {
+    chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
+  }
 }
 
 // Firefox 侧栏：无 openPanelOnActionClick，需手动监听 action 图标点击 → sidebarAction.open()。
@@ -34,6 +33,8 @@ if (typeof browser !== 'undefined' && browser.sidebarAction) {
 // 菜单必须「先 removeAll 再 create」——onInstalled 在更新/重载时同样触发，而菜单 id 是持久的，
 // 直接 create 会报 duplicate id（控制台报错且菜单不会更新）。
 chrome.runtime.onInstalled.addListener((details) => {
+  ensureSidePanelBehavior();
+
   if (details.reason === 'install') {
     console.log('Web Share Helper installed');
 
@@ -60,12 +61,11 @@ chrome.runtime.onInstalled.addListener((details) => {
   });
 });
 
-// 监听配置变更，更新缓存
-chrome.storage.onChanged.addListener((changes) => {
-  if (changes.serverUrl || changes.includeImages || changes.authToken || changes.authUsername) {
-    configCache = null; // 清除缓存，下次读取时重新加载
-  }
-});
+if (chrome.runtime.onStartup && chrome.runtime.onStartup.addListener) {
+  chrome.runtime.onStartup.addListener(() => {
+    ensureSidePanelBehavior();
+  });
+}
 
 // 监听来自 content script 或 popup 的消息
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
@@ -310,16 +310,14 @@ function showNotification(title, message) {
 }
 
 /**
- * 获取配置（带缓存）
+ * 按需从存储读取配置（U-09：移除内存缓存与 storage.onChanged 监听，避免无关存储写入唤醒 MV3 SW）
  */
 async function getConfig() {
-  if (configCache) return configCache;
   // includeImages 也必须读：右键菜单分支要用它决定 main/selection 是否内嵌图片（曾漏读 → 恒 undefined →
   // 右键分享永远不内嵌图片，无视面板上的开关）
   const cfg = await chrome.storage.local.get(['serverUrl', 'authToken', 'includeImages']);
   // 空/缺键回退到生产默认值（旧版本安装的存储里是空串；右键分享不能因此静默失败）
-  configCache = { ...cfg, serverUrl: (cfg.serverUrl || '').trim() || DEFAULT_SERVER_URL };
-  return configCache;
+  return { ...cfg, serverUrl: (cfg.serverUrl || '').trim() || DEFAULT_SERVER_URL };
 }
 
 // 创建右键菜单（已移至上方 onInstalled 监听器内，先 removeAll 再 create）

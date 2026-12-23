@@ -138,7 +138,20 @@ async function askQa() {
   const turn = { q, a: '', include: true };
   sceneConv.turns.push(turn);
   setQaDraft(ownerTabId, '');
-  qaStreamRef = { conv: sceneConv, turn }; // 流式增量渲染的落点（可能不属于当前活动对话）
+  // U-08：流式落点与节流/冻结块状态存入 per-tab 槽位，避免多 tab 并发流式互相覆盖
+  const streamRef = {
+    conv: sceneConv,
+    turn,
+    el: null,
+    frozenEl: null,
+    tailEl: null,
+    frozenEnd: 0,
+    frozenCount: 0,
+    lastFlushMs: 0,
+    timerId: null,
+    rafId: null,
+  };
+  panelUiOf(ownerTabId).qaStream = streamRef;
   setTabBusy('qa', ownerTabId, true);      // 禁用输入/发送（按 tab 归属）
   const abortCtrl = new AbortController();
   setTabAbort('qa', ownerTabId, abortCtrl);
@@ -162,7 +175,7 @@ async function askQa() {
       },
       onDelta: (frag, full) => {
         turn.a = full; // 持续写入轮次对象（面板切走时闭包仍在积累，完成时归档）
-        scheduleQaStreamRender();
+        scheduleQaStreamRender(ownerTabId);
       },
       onFinishReason: (r) => { if (r === 'length') turn.truncated = true; },
     });
@@ -193,8 +206,11 @@ async function askQa() {
   } finally {
     setTabBusy('qa', ownerTabId, false);
     setTabAbort('qa', ownerTabId, null);
-    flushQaStreamRender(true); // 确保最后一次渲染落地（成功路径 renderQaTurns 已全量渲染，此处幂等）
-    qaStreamRef = null;
+    const ui = panelUiOf(ownerTabId);
+    if (ui.qaStream && ui.qaStream.turn === turn) {
+      cancelQaStreamSchedule(ui.qaStream);
+      ui.qaStream = null;
+    }
   }
 }
 
@@ -257,30 +273,177 @@ function qaTurnHtml(t, ci, ti) {
   '</div>';
 }
 
-// 流式渲染节流：delta 高频到达，重渲染 Markdown 限频 80ms 一次；结束时 flushQaStreamRender(true) 兜底
-function scheduleQaStreamRender() {
-  if (qaFlushTimerId != null) return;
-  qaFlushTimerId = setTimeout(() => { qaFlushTimerId = null; flushQaStreamRender(); }, 80);
+const QA_STREAM_INTERVAL_MS = 80;
+
+function cancelQaStreamSchedule(ref) {
+  if (!ref) return;
+  if (ref.timerId != null) { clearTimeout(ref.timerId); ref.timerId = null; }
+  if (ref.rafId != null) {
+    if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(ref.rafId);
+    ref.rafId = null;
+  }
 }
 
-function flushQaStreamRender(force) {
-  if (qaFlushTimerId != null) {
-    if (!force) return;
-    clearTimeout(qaFlushTimerId);
-    qaFlushTimerId = null;
+// U-08：将未冻结的 Markdown 文本按「围栏代码块（``` / ~~~）外的顶层空行」切分为已完成块与活动尾块。
+// 返回 { frozen: string[], tail: string, consumedLen: number }，其中 text.slice(consumedLen) === tail。
+function splitMarkdownBlocks(text) {
+  if (!text) return { frozen: [], tail: '', consumedLen: 0 };
+  const frozen = [];
+  let fenceChar = '';
+  let fenceLen = 0;
+  let blockStart = -1;
+  let blockEnd = 0;
+  let consumedLen = 0;
+  let pos = 0;
+  const len = text.length;
+
+  while (pos < len) {
+    const nl = text.indexOf('\n', pos);
+    const lineEnd = nl === -1 ? len : nl;
+    const nextPos = nl === -1 ? len : nl + 1;
+    const rawLine = text.slice(pos, lineEnd);
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+
+    if (fenceChar) {
+      const closeRe = fenceChar === '`' ? /^(`{3,})\s*$/ : /^(~{3,})\s*$/;
+      const cm = closeRe.exec(line);
+      if (cm && cm[1].length >= fenceLen) {
+        fenceChar = '';
+        fenceLen = 0;
+      }
+      blockEnd = lineEnd;
+    } else if (!line.trim()) {
+      // 只有真正以换行结束的空行才构成块边界（防止末尾缩进空白误切多级列表）
+      if (nl !== -1) {
+        if (blockStart !== -1) {
+          frozen.push(text.slice(blockStart, blockEnd));
+          blockStart = -1;
+        }
+        consumedLen = nextPos;
+      }
+    } else {
+      if (blockStart === -1) blockStart = pos;
+      blockEnd = lineEnd;
+      const openMatch = /^(`{3,}|~{3,})(.*)$/.exec(line);
+      if (openMatch && !(openMatch[1][0] === '`' && openMatch[2].includes('`'))) {
+        fenceChar = openMatch[1][0];
+        fenceLen = openMatch[1].length;
+      }
+    }
+    pos = nextPos;
   }
+
+  return { frozen, tail: text.slice(consumedLen), consumedLen };
+}
+
+// U-08 流式渲染节流：以 requestAnimationFrame 合并帧更新并限频 ~80ms（无 rAF 环境回退 setTimeout）
+function scheduleQaStreamRender(tabId = panelTabId) {
+  if (!panelShows(tabId)) return;
+  const ref = panelUiOf(tabId).qaStream;
+  if (!ref || ref.timerId != null || ref.rafId != null) return;
+  const elapsed = Date.now() - (ref.lastFlushMs || 0);
+  const wait = elapsed >= QA_STREAM_INTERVAL_MS ? 0 : (QA_STREAM_INTERVAL_MS - elapsed);
+
+  if (typeof requestAnimationFrame === 'function') {
+    const queueRaf = () => {
+      ref.timerId = null;
+      ref.rafId = requestAnimationFrame(() => {
+        ref.rafId = null;
+        flushQaStreamRender(false, tabId);
+      });
+    };
+    if (wait > 0) ref.timerId = setTimeout(queueRaf, wait);
+    else queueRaf();
+  } else {
+    ref.timerId = setTimeout(() => {
+      ref.timerId = null;
+      flushQaStreamRender(false, tabId);
+    }, wait > 0 ? wait : QA_STREAM_INTERVAL_MS);
+  }
+}
+
+function flushQaStreamRender(force, tabId = panelTabId) {
+  const ui = panelUiOf(tabId);
+  const ref = ui.qaStream;
+  if (ref) {
+    if (ref.timerId != null || ref.rafId != null) {
+      if (!force) return;
+      cancelQaStreamSchedule(ref);
+    }
+    ref.lastFlushMs = Date.now();
+  }
+  if (!panelShows(tabId)) return;
   const qa = window.currentQa;
   if (!qa || !qa.conversations) return;
   // 场景已切换：不写当前面板（turn 对象仍在闭包里积累，完成时归档回原页）
   if (qa.sceneCapture !== currentCapture) return;
   // 定位流式那一轮所属的对话与下标（用户可能已切到别的对话，答案仍要落在发起它的那个对话里）
-  const ref = qaStreamRef;
   const ci = ref ? qa.conversations.indexOf(ref.conv) : -1;
   const ti = ref && ci >= 0 ? ref.conv.turns.indexOf(ref.turn) : -1;
-  if (ci < 0 || ti < 0) { renderQaTurns(); return; }
+  if (ci < 0 || ti < 0) {
+    if (ref) renderQaTurns();
+    return;
+  }
   const el = qaMessages.querySelector('.qa-conversation[data-qa-conv="' + ci + '"] .qa-turn:nth-child(' + (ti + 1) + ') .qa-a');
   if (!el) { renderQaTurns(); return; }
-  el.innerHTML = ref.turn.a ? renderMarkdown(ref.turn.a) : '等待回答…';
+
+  const text = ref.turn.a || '';
+  // 最终强制对齐：用 renderMarkdown(fullAnswer) 全文渲染，确保与非流式输出 100% 一致
+  if (force) {
+    el.innerHTML = text
+      ? renderMarkdown(text) + (ref.turn.truncated ? '<div style="color:#a94442;font-size:11px;margin-top:2px">（回答被长度上限截断）</div>' : '')
+      : '<div style="color:var(--text-3)">等待回答…</div>';
+    ref.el = null;
+    ref.frozenEl = null;
+    ref.tailEl = null;
+    ref.frozenEnd = 0;
+    ref.frozenCount = 0;
+    return;
+  }
+
+  if (!text) {
+    el.innerHTML = '<div style="color:var(--text-3)">等待回答…</div>';
+    ref.el = null;
+    ref.frozenEl = null;
+    ref.tailEl = null;
+    ref.frozenEnd = 0;
+    ref.frozenCount = 0;
+    return;
+  }
+
+  // U-08 冻结块增量渲染：已完成段落写入 .qa-a-frozen 后不再重解析/替换（保留用户划词选区），
+  // 每次帧刷新仅重解析尾部活动块 .qa-a-tail（O(L)）
+  if (ref.el !== el || !ref.frozenEl || !ref.tailEl || ref.frozenEl.parentNode !== el || ref.tailEl.parentNode !== el || text.length < ref.frozenEnd) {
+    el.textContent = '';
+    const frozenEl = document.createElement('div');
+    frozenEl.className = 'qa-a-frozen';
+    const tailEl = document.createElement('div');
+    tailEl.className = 'qa-a-tail';
+    el.appendChild(frozenEl);
+    el.appendChild(tailEl);
+    ref.el = el;
+    ref.frozenEl = frozenEl;
+    ref.tailEl = tailEl;
+    ref.frozenEnd = 0;
+    ref.frozenCount = 0;
+  }
+
+  const unparsed = text.slice(ref.frozenEnd);
+  const { frozen, tail, consumedLen } = splitMarkdownBlocks(unparsed);
+  if (frozen.length) {
+    const frag = document.createDocumentFragment();
+    for (const block of frozen) {
+      const holder = document.createElement('div');
+      holder.innerHTML = renderMarkdown(block);
+      while (holder.firstChild) frag.appendChild(holder.firstChild);
+    }
+    ref.frozenEl.appendChild(frag);
+    ref.frozenEnd += consumedLen;
+    ref.frozenCount += frozen.length;
+  } else if (consumedLen > 0) {
+    ref.frozenEnd += consumedLen;
+  }
+  ref.tailEl.innerHTML = tail ? renderMarkdown(tail) : '';
 }
 
 // 「新对话」：追加一个新对话并设为活动——旧对话保留在页面上（点任一个即可切回继续追问），
@@ -293,13 +456,26 @@ function startNewConversation() {
   renderQaTurns(); // 新对话此刻还没有轮次，先渲染出活动标记（旧对话 frame 保持不变）
 }
 
-// 切换活动对话：点任一对话 frame 即把后续提问接到它上面（各自沿用自己那份上下文）。
+// 切换活动对话（U-08）：直接 O(1) 切换旧/新 .qa-conversation 的 .active 类，仅目标节点缺失时回退全量渲染。
 function switchConversation(ci) {
   const qa = window.currentQa;
   if (!qa || !qa.conversations || !qa.conversations[ci]) return;
   if (qa.activeIndex === ci) return;
+  const prevIndex = qa.activeIndex;
   qa.activeIndex = ci;
-  renderQaTurns();
+  const nextEl = qaMessages.querySelector('.qa-conversation[data-qa-conv="' + ci + '"]');
+  if (!nextEl) {
+    renderQaTurns();
+    return;
+  }
+  const prevEl = qaMessages.querySelector('.qa-conversation[data-qa-conv="' + prevIndex + '"]');
+  if (prevEl) {
+    prevEl.classList.remove('active');
+  } else {
+    const stale = qaMessages.querySelector('.qa-conversation.active');
+    if (stale && stale !== nextEl) stale.classList.remove('active');
+  }
+  nextEl.classList.add('active');
 }
 
 // 上传轮次上限：与 worker sanitizeQa 的 QA_MAX_TURNS 一致——超出部分服务端会静默丢弃，

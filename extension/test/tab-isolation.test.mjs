@@ -331,3 +331,113 @@ test('F57 关闭标签页 → 丢弃该 tab 的内容缓存与 UI 状态；在�
   assert.equal(win.tabCacheSize(), 0, '关闭 tab1 → 内容缓存丢弃');
   assert.equal(win.panelUiStateCount(), 1, '关闭 tab1 → UI 状态槽位丢弃且不被在跑的计时器复活');
 });
+
+// ---- 11. U-08 多 tab 并发流式问答隔离：per-tab qaStream 不碰撞、不退化全量重渲染、finally 仅清自身 ----
+test('U-08 多 tab 并发流式问答：per-tab qaStream 互不覆盖、各自增量渲染、先结束 tab 不清后一个 tab 的 ref', async () => {
+  let releaseA = null;
+  let releaseB = null;
+  const gateA = new Promise((r) => { releaseA = r; });
+  const gateB = new Promise((r) => { releaseB = r; });
+  let reqCount = 0;
+
+  const env = makeEnv({ htmlText: HTML(), activeTabId: 1, storage: { llm: LLM_CFG } });
+  env.window.fetch = async () => {
+    const n = ++reqCount;
+    if (n === 1) {
+      return sseResponse([
+        sse({ choices: [{ delta: { content: 'A段1\n\n' } }] }),
+        sse({ choices: [{ delta: { content: 'A段2' } }] }),
+        sse({ choices: [{ delta: {}, finish_reason: 'stop' }] }),
+        'data: [DONE]\n\n',
+      ], { head: 1, gate: gateA });
+    }
+    return sseResponse([
+      sse({ choices: [{ delta: { content: 'B段1\n\n' } }] }),
+      sse({ choices: [{ delta: { content: 'B段2' } }] }),
+      sse({ choices: [{ delta: {}, finish_reason: 'stop' }] }),
+      'data: [DONE]\n\n',
+    ], { head: 1, gate: gateB });
+  };
+
+  const win = await boot(env);
+  assert.equal(win.qaStreamRef, undefined, '不再使用窗口级全局 qaStreamRef');
+  assert.equal(win.qaFlushTimerId, undefined, '不再使用窗口级全局 qaFlushTimerId');
+
+  // Tab 1 发起流式问答（停在 gateA）
+  win.currentCapture = captureOf('A', 'https://a.test/', { ownerTabId: 1 });
+  win.showCapturedContent();
+  el(win, 'qaInput').value = '问A';
+  const pendingA = win.askQa();
+  await tick(30);
+  const streamA = win.panelUiOf(1).qaStream;
+  assert.ok(streamA && streamA.turn.q === '问A', 'tab1 拥有独立的 qaStream');
+
+  // 切到 Tab 2 并发起第二个流式问答（停在 gateB）
+  await activate(env, 2);
+  win.currentCapture = captureOf('B', 'https://b.test/', { ownerTabId: 2 });
+  win.showCapturedContent();
+  el(win, 'qaInput').value = '问B';
+  const pendingB = win.askQa();
+  await tick(40);
+  const streamB = win.panelUiOf(2).qaStream;
+  assert.ok(streamB && streamB.turn.q === '问B', 'tab2 拥有独立的 qaStream');
+  assert.equal(win.panelUiOf(1).qaStream, streamA, 'tab2 启动流式不会覆盖 tab1 的 qaStream');
+
+  // Tab 2 在流式期间使用增量 .qa-a-frozen/.qa-a-tail（不退化为全量 renderQaTurns）
+  let fullRenders = 0;
+  const origRenderQa = win.renderQaTurns;
+  win.renderQaTurns = () => { fullRenders++; return origRenderQa(); };
+  await tick(100);
+  assert.equal(fullRenders, 0, '流式增量刷新绝不退化为全量 renderQaTurns');
+  assert.ok(el(win, 'qaMessages').querySelector('.qa-a-frozen'), 'tab2 正常走冻结块增量渲染');
+
+  // 先让 Tab 1 在后台完成：tab1 的 finally 只能清 tab1 自己的 qaStream，不得碰 tab2
+  releaseA();
+  await pendingA;
+  assert.equal(win.panelUiOf(1).qaStream, null, 'tab1 完成后清理自身 qaStream');
+  assert.equal(win.panelUiOf(2).qaStream, streamB, 'tab1 的 finally 绝不清空 tab2 仍在流式的 qaStream');
+  assert.ok(!el(win, 'qaMessages').textContent.includes('A段'), 'tab1 结果不串进 tab2 DOM');
+
+  // 再让 Tab 2 完成
+  win.renderQaTurns = origRenderQa;
+  releaseB();
+  await pendingB;
+  assert.equal(win.panelUiOf(2).qaStream, null, 'tab2 完成后清理自身 qaStream');
+  assert.equal(win.currentQa.conversations[0].turns[0].a, 'B段1\n\nB段2', 'tab2 最终回答完整');
+
+  // 切回 Tab 1：归档结果完整恢复
+  await activate(env, 1);
+  assert.equal(win.currentQa.conversations[0].turns[0].a, 'A段1\n\nA段2', '切回 tab1 恢复完整回答');
+});
+
+// ---- 12. X-02 后台 tab 的 Port captureProgress 严格隔离 ----
+test('X-02 后台 tab 的 captureProgress Port 进度只写归属 tab 槽位，不污染当前展示 tab', async () => {
+  const env = makeEnv({ htmlText: HTML(), activeTabId: 1 });
+  const portListeners = [];
+  let disconnected = 0;
+  env.chrome.tabs.connect = (tabId, info) => {
+    assert.equal(info.name, 'captureProgress');
+    return {
+      onMessage: { addListener(fn) { portListeners.push(fn); } },
+      disconnect() { disconnected++; },
+    };
+  };
+  let finishCapture = null;
+  env.chrome.tabs.sendMessage = () => new Promise((res) => {
+    finishCapture = () => res({ success: true, data: captureOf('A', 'https://a.test/') });
+  });
+  const win = await boot(env);
+
+  const pending = win.capturePage('full');
+  await tick();
+  await activate(env, 2); // 切走至 tab2
+
+  // tab1 的 Port 持续上报图片进度：只能落入 tab1 槽位，绝不能写到 tab2 面板
+  portListeners[0]({ action: 'captureProgress', stage: 'images', detail: { done: 7, total: 20 } });
+  assert.doesNotMatch(el(win, 'captureStatusText').textContent, /内嵌图片 7\/20/, 'tab2 面板不受 tab1 Port 进度污染');
+  assert.match(win.panelUiOf(1).badges.capture.text, /内嵌图片 7\/20/, 'tab1 槽位记录了 Port 进度');
+
+  finishCapture();
+  await pending;
+  assert.equal(disconnected, 1, 'tab1 抓取完成后安全断开 Port');
+});

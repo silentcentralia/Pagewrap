@@ -822,3 +822,204 @@ test('问答联网搜索开关：点「联网」后 DeepSeek 请求附带 deepse
   assert.deepEqual(sentBodies[0].tools, [{ type: 'deepseek_web_search', name: 'deepseek_web_search' }], 'DeepSeek 附带内置联网搜索工具');
   assert.ok(sentBodies[0].messages[0].content.includes('补充（联网搜索）'), '开启联网时系统提示附带联网标注规则');
 });
+
+// ---- U-08：splitMarkdownBlocks / 冻结块 O(L) 流式渲染 / rAF 限频 / O(1) switchConversation ----
+
+test('U-08 splitMarkdownBlocks：按围栏外顶层空行切分；``` 与 ~~~ 未闭合围栏内空行绝不切分', async () => {
+  const env = makeEnv({});
+  const win = await bootPopup(env);
+  const split = (s) => JSON.parse(JSON.stringify(win.splitMarkdownBlocks(s)));
+
+  // 普通段落按空行切分
+  assert.deepEqual(split('第一段\n\n第二段\n\n尾部'), {
+    frozen: ['第一段', '第二段'],
+    tail: '尾部',
+    consumedLen: '第一段\n\n第二段\n\n'.length,
+  });
+
+  // 单换行或末尾未换行的缩进空白不切分（防误切多级列表）
+  assert.deepEqual(split('列表项1\n   '), { frozen: [], tail: '列表项1\n   ', consumedLen: 0 });
+
+  // 未闭合 ``` 围栏内的空行绝不切分
+  const openBacktick = '前段\n\n```js\nconst a = 1;\n\nconst b = 2;';
+  assert.deepEqual(split(openBacktick), {
+    frozen: ['前段'],
+    tail: '```js\nconst a = 1;\n\nconst b = 2;',
+    consumedLen: '前段\n\n'.length,
+  });
+
+  // 闭合 ``` 围栏后遇空行 → 整块代码冻结
+  const closedBacktick = '前段\n\n```js\nconst a = 1;\n\nconst b = 2;\n```\n\n后段';
+  assert.deepEqual(split(closedBacktick), {
+    frozen: ['前段', '```js\nconst a = 1;\n\nconst b = 2;\n```'],
+    tail: '后段',
+    consumedLen: '前段\n\n```js\nconst a = 1;\n\nconst b = 2;\n```\n\n'.length,
+  });
+
+  // ~~~ 围栏同样保护内部空行
+  const openTilde = '前段\n\n~~~\nline1\n\nline2';
+  assert.deepEqual(split(openTilde), {
+    frozen: ['前段'],
+    tail: '~~~\nline1\n\nline2',
+    consumedLen: '前段\n\n'.length,
+  });
+  const closedTilde = '前段\n\n~~~\nline1\n\nline2\n~~~\n\n收尾';
+  assert.deepEqual(split(closedTilde), {
+    frozen: ['前段', '~~~\nline1\n\nline2\n~~~'],
+    tail: '收尾',
+    consumedLen: '前段\n\n~~~\nline1\n\nline2\n~~~\n\n'.length,
+  });
+
+  // 四反引号围栏内的三反引号行不提前闭合
+  const nestedFence = '````md\n```\ninner\n\n```\nstill inside';
+  assert.deepEqual(split(nestedFence), { frozen: [], tail: nestedFence, consumedLen: 0 });
+});
+
+test('U-08 冻结块流式渲染：已完成段落保留 DOM 节点引用不重解析，仅更新 .qa-a-tail；最终与 renderMarkdown 100% 一致', async () => {
+  const env = makeEnv({});
+  const win = await bootPopup(env);
+  markQaCaptured(win);
+  const qa = seedQa(win, [[{ q: '测试流式', a: '', include: true }]]);
+  const conv = qa.conversations[0];
+  const turn = conv.turns[0];
+  win.renderQaTurns();
+
+  win.panelUiOf(win.panelTabId).qaStream = {
+    conv, turn, el: null, frozenEl: null, tailEl: null,
+    frozenEnd: 0, frozenCount: 0, lastFlushMs: 0, timerId: null, rafId: null,
+  };
+
+  // 记录流式阶段传给 renderMarkdown 的参数，验证不会重复解析已冻结块
+  const parsedInputs = [];
+  const origRenderMd = win.renderMarkdown;
+  win.renderMarkdown = (s) => { parsedInputs.push(s); return origRenderMd(s); };
+
+  // 1) 首段已完成 + 第二段进行中
+  turn.a = '第一段内容\n\n第二段进行';
+  win.flushQaStreamRender(false);
+  const qaA = win.document.querySelector('.qa-a');
+  const frozenEl = qaA.querySelector('.qa-a-frozen');
+  const tailEl = qaA.querySelector('.qa-a-tail');
+  assert.ok(frozenEl && tailEl, '流式期间拆分为 .qa-a-frozen + .qa-a-tail');
+  const p1Node = frozenEl.firstChild;
+  assert.equal(p1Node.textContent, '第一段内容', '首段已冻结');
+  assert.equal(tailEl.textContent, '第二段进行', '尾段在 .qa-a-tail 渲染');
+
+  // 2) 第二段继续增长，随后进入未闭合代码块（含内部空行）
+  parsedInputs.length = 0;
+  turn.a = '第一段内容\n\n第二段完成\n\n```js\nlet x = 1;\n\nlet y = 2;';
+  win.flushQaStreamRender(false);
+  assert.equal(frozenEl.firstChild, p1Node, '第一段 DOM 节点保持原对象引用（用户划词选区不被破坏）');
+  assert.equal(frozenEl.children.length, 2, '第二段完成并追加进 .qa-a-frozen');
+  const p2Node = frozenEl.children[1];
+  assert.ok(!parsedInputs.some((s) => s.includes('第一段内容')), '已冻结的第一段绝不被再次传给 renderMarkdown');
+  assert.match(tailEl.innerHTML, /<pre/, '未闭合围栏代码块完整留在 .qa-a-tail 中');
+
+  // 3) 代码块闭合 + 引入更浅标题（检验最终全文对齐）
+  parsedInputs.length = 0;
+  turn.a = '第一段内容\n\n第二段完成\n\n```js\nlet x = 1;\n\nlet y = 2;\n```\n\n### 小节\n\n## 主节';
+  win.flushQaStreamRender(false);
+  assert.equal(frozenEl.firstChild, p1Node, '第一段引用仍未变');
+  assert.equal(frozenEl.children[1], p2Node, '第二段引用仍未变');
+  assert.ok(!parsedInputs.some((s) => s.includes('第一段内容') || s.includes('第二段完成')), '仅解析新增片段，O(L)');
+
+  // 4) 最终强制对齐：与一次性 renderMarkdown(fullAnswer) 100% 字节一致
+  const fullAnswer = turn.a;
+  win.flushQaStreamRender(true);
+  assert.equal(qaA.querySelector('.qa-a-frozen'), null, '完成后移除流式包装容器');
+  assert.equal(qaA.innerHTML, origRenderMd(fullAnswer), '最终 HTML 与非流式 renderMarkdown(fullAnswer) 100% 一致');
+});
+
+test('U-08 scheduleQaStreamRender：rAF 合并更新（~80ms 节流）及无 rAF 环境 setTimeout 回退', async () => {
+  // 1) 有 rAF 环境：高频 delta 合并成单次 rAF，80ms 内后续 delta 经 setTimeout 节流再进 rAF
+  {
+    const env = makeEnv({});
+    const win = await bootPopup(env);
+    markQaCaptured(win);
+    const qa = seedQa(win, [[{ q: 'q', a: '', include: true }]]);
+    const turn = qa.conversations[0].turns[0];
+    win.renderQaTurns();
+    const ref = {
+      conv: qa.conversations[0], turn, el: null, frozenEl: null, tailEl: null,
+      frozenEnd: 0, frozenCount: 0, lastFlushMs: 0, timerId: null, rafId: null,
+    };
+    win.panelUiOf(win.panelTabId).qaStream = ref;
+
+    const rafQueue = [];
+    win.requestAnimationFrame = (cb) => { rafQueue.push(cb); return rafQueue.length; };
+    win.cancelAnimationFrame = () => {};
+
+    for (let i = 1; i <= 10; i++) {
+      turn.a = 'chunk-' + i;
+      win.scheduleQaStreamRender();
+    }
+    assert.equal(rafQueue.length, 1, '同帧内 10 次 delta 合并为 1 次 rAF');
+    rafQueue.shift()();
+    assert.match(win.document.querySelector('.qa-a').textContent, /chunk-10/, 'rAF 落地最新内容');
+
+    // 紧接着 80ms 内再次到达 delta → 走 setTimeout 节流（不立即排队 rAF）
+    turn.a = 'chunk-11';
+    win.scheduleQaStreamRender();
+    assert.equal(rafQueue.length, 0, '80ms 门控期内不立即触发第二次 rAF');
+    assert.notEqual(ref.timerId, null, '已挂起 80ms 门控 timer');
+    win.cancelQaStreamSchedule(ref);
+  }
+
+  // 2) 无 rAF 环境：自动回退 setTimeout 节流渲染
+  {
+    const env = makeEnv({});
+    const win = await bootPopup(env);
+    win.requestAnimationFrame = undefined;
+    markQaCaptured(win);
+    const qa = seedQa(win, [[{ q: 'q', a: 'fallback-text', include: true }]]);
+    const ref = {
+      conv: qa.conversations[0], turn: qa.conversations[0].turns[0], el: null, frozenEl: null, tailEl: null,
+      frozenEnd: 0, frozenCount: 0, lastFlushMs: 0, timerId: null, rafId: null,
+    };
+    win.panelUiOf(win.panelTabId).qaStream = ref;
+    win.renderQaTurns();
+
+    win.scheduleQaStreamRender();
+    assert.notEqual(ref.timerId, null, '无 rAF 时回退 setTimeout');
+    await new Promise((r) => setTimeout(r, 110));
+    assert.match(win.document.querySelector('.qa-a').textContent, /fallback-text/, 'setTimeout 回退正常渲染');
+  }
+});
+
+test('U-08 switchConversation：O(1) 原地切换 .active 类（不重建 DOM），目标元素缺失时回退全量渲染', async () => {
+  const env = makeEnv({});
+  const win = await bootPopup(env);
+  markQaCaptured(win);
+  seedQa(win, [
+    [{ q: '旧问', a: '旧答', include: true }],
+    [{ q: '新问', a: '新答', include: true }],
+  ], 1);
+  win.renderQaTurns();
+
+  const messages = win.document.getElementById('qaMessages');
+  const conv0 = messages.querySelector('.qa-conversation[data-qa-conv="0"]');
+  const conv1 = messages.querySelector('.qa-conversation[data-qa-conv="1"]');
+  const answer0 = conv0.querySelector('.qa-a');
+  assert.equal(conv0.classList.contains('active'), false);
+  assert.equal(conv1.classList.contains('active'), true);
+
+  let renderMarkdownCalls = 0;
+  const origMd = win.renderMarkdown;
+  win.renderMarkdown = (s) => { renderMarkdownCalls++; return origMd(s); };
+
+  win.switchConversation(0);
+  assert.equal(win.currentQa.activeIndex, 0);
+  assert.equal(renderMarkdownCalls, 0, 'O(1) 切换不触发任何 renderMarkdown 重渲染');
+  assert.equal(messages.querySelector('.qa-conversation[data-qa-conv="0"]'), conv0, 'DOM 节点引用原封不动');
+  assert.equal(messages.querySelector('.qa-conversation[data-qa-conv="1"]'), conv1, '旧对话 DOM 节点原封不动');
+  assert.equal(conv0.querySelector('.qa-a'), answer0, '子节点原封不动（保留划词/滚动状态）');
+  assert.equal(conv0.classList.contains('active'), true, '目标对话加上 .active');
+  assert.equal(conv1.classList.contains('active'), false, '原对话移除 .active');
+
+  // 目标元素缺失（例如尚未渲染到 DOM 的新对话）→ 安全回退 renderQaTurns()
+  win.currentQa.conversations.push({ sessionId: 'sess-2', turns: [{ q: '第三问', a: '第三答', include: true }] });
+  win.switchConversation(2);
+  assert.equal(win.currentQa.activeIndex, 2);
+  assert.ok(renderMarkdownCalls > 0, '目标元素缺失时回退 renderQaTurns');
+  assert.equal(messages.querySelector('.qa-conversation[data-qa-conv="2"]').classList.contains('active'), true);
+});

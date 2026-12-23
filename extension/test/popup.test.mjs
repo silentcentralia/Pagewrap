@@ -1014,7 +1014,7 @@ test('13c capture full 模式存储无 includeImages（未设置）→ 仍 inclu
 // 与 F30（summaryProgress）同款交互但 DOM id 独立；content script 经 runtime.sendMessage
 // {action:'captureProgress'} 上报，popup 的 onMessage 监听分发到 handleCaptureProgress。
 
-test("D1 接收 captureProgress 消息 → 阶段显示在抓取状态栏（合并详情）+ 追加历史（失败盒显示时可见）", async () => {
+test("D1 接收 captureProgress 消息 → 阶段显示在抓取状态栏（合并详情）+ 内存记录历史（隐藏态不动 DOM，失败展开后可见）", async () => {
   const env = makeEnv({ storage: {} });
   const win = await bootPopup(env);
   assert.equal(win.document.getElementById('captureProgress').style.display, 'none', "失败详情盒初始隐藏");
@@ -1023,7 +1023,12 @@ test("D1 接收 captureProgress 消息 → 阶段显示在抓取状态栏（合�
   const statusText = win.document.getElementById('captureStatusText');
   assert.match(statusText.textContent, /内嵌图片 5\/8/, "阶段显示在抓取状态栏（合并详细态）");
   assert.equal(win.document.getElementById('captureProgress').style.display, 'none', "运行中不显示失败详情盒（仅失败时显示）");
-  assert.match(win.document.getElementById('captureProgressHistory').textContent, /内嵌图片 5\/8/, "历史已追加（失败时展示）");
+  assert.equal(win.document.getElementById('captureProgressHistory').children.length, 0, "U-05：隐藏态不构建/变更 history DOM");
+  const memHistory = win.panelUiOf(win.panelTabId).progs.capture.history.join('\n');
+  assert.match(memHistory, /内嵌图片 5\/8/, "历史已记录在内存中");
+  // 失败展开时一次性把内存历史渲染到 DOM
+  win.finalizeCaptureProgress('抓取失败', { failed: true });
+  assert.match(win.document.getElementById('captureProgressHistory').textContent, /内嵌图片 5\/8/, "失败展开后历史渲染到 DOM");
   assert.equal(win.document.getElementById('captureProgressHistoryBtn'), null, "无展开按钮");
 });
 
@@ -1054,7 +1059,7 @@ test("D3 抓取失败「已取消」→ 状态栏提示已取消 + 失败详情�
   assert.match(win.document.getElementById('captureProgressHistory').textContent, /开始抓取/, "失败详情盒含处理记录");
 });
 
-test("D4 抓取成功 → 状态栏显示完成+用时、失败详情盒隐藏、取消按钮隐藏、历史已记录但盒隐藏", async () => {
+test("D4 抓取成功 → 状态栏显示完成+用时、失败详情盒隐藏、取消按钮隐藏、历史记录于内存且隐藏态零 DOM 写入", async () => {
   const env = makeEnv({ storage: {} });
   env.window.chrome.tabs.sendMessage = async () => ({ success: true, data: FIXTURE });
   const win = await bootPopup(env);
@@ -1064,8 +1069,120 @@ test("D4 抓取成功 → 状态栏显示完成+用时、失败详情盒隐藏�
   assert.equal(win.document.getElementById('captureProgress').style.display, 'none', "成功态失败详情盒隐藏（成功不显示历史过程）");
   assert.equal(win.document.getElementById('captureCancelBtn').style.display, 'none', "成功后取消按钮隐藏");
   const history = win.document.getElementById('captureProgressHistory');
-  assert.match(history.textContent, /开始抓取/, "历史含开始阶段");
-  assert.match(history.textContent, /抓取完成/, "历史含完成");
+  assert.equal(history.children.length, 0, "U-05：成功态始终隐藏，不创建任何隐藏历史 DOM 节点");
+  const memHistory = win.panelUiOf(win.panelTabId).progs.capture.history.join('\n');
+  assert.match(memHistory, /开始抓取/, "内存历史含开始阶段");
+  assert.match(memHistory, /抓取完成/, "内存历史含完成");
+});
+
+test("U-05 进度历史：隐藏态零 DOM 变更 → 失败时 DocumentFragment 一次渲染 → 展开后 progAppend O(1) 单行追加且无双渲染", async () => {
+  const env = makeEnv({ storage: {} });
+  const win = await bootPopup(env);
+  const historyEl = win.document.getElementById('captureProgressHistory');
+
+  const appendCalls = [];
+  const origAppend = historyEl.appendChild.bind(historyEl);
+  historyEl.appendChild = (node) => {
+    appendCalls.push(node.nodeType);
+    return origAppend(node);
+  };
+
+  win.startCaptureProgress('full');
+  for (let i = 1; i <= 50; i++) {
+    win.handleCaptureProgress('images', { done: i, total: 50 });
+  }
+  assert.equal(appendCalls.length, 0, '隐藏态 50 次进度事件期间零次 appendChild（消除 O(N^2) 隐形 DOM 重建）');
+  assert.equal(historyEl.children.length, 0, '隐藏态 history DOM 为空');
+  assert.equal(win.panelUiOf(win.panelTabId).progs.capture.history.length, 51, '全部 51 条日志均已记入内存');
+
+  // 失败展开：用 DocumentFragment 一次性插入全部 51 行
+  win.finalizeCaptureProgress('抓取失败', { failed: true });
+  assert.equal(appendCalls.length, 1, '失败展开时仅调用一次 appendChild');
+  assert.equal(appendCalls[0], win.Node.DOCUMENT_FRAGMENT_NODE, '一次性提交 DocumentFragment');
+  assert.equal(historyEl.children.length, 51, '全部 51 行一次性渲染到 DOM');
+
+  // 展开态下继续 progAppend / handleCaptureProgress：仅 O(1) 追加单行 div，不清空重建既有节点
+  const firstRow = historyEl.children[0];
+  win.progAppend('capture', '补充失败细节');
+  assert.equal(appendCalls.length, 2, '展开态 progAppend 仅触发 1 次 appendChild');
+  assert.equal(appendCalls[1], win.Node.ELEMENT_NODE, '仅追加单个新 div 节点');
+  assert.equal(historyEl.children[0], firstRow, '既有行 DOM 节点引用不变（未 innerHTML 清空重建）');
+  assert.equal(historyEl.children.length, 52);
+
+  // 展开态下 handleCaptureProgress：不触发 show+append 双重渲染，仅 1 次单行追加
+  win.handleCaptureProgress('sanitize', {});
+  assert.equal(appendCalls.length, 3, 'handleCaptureProgress 仅追加 1 次（消除双重 renderProgHistory）');
+  assert.equal(historyEl.children[0], firstRow, '既有行节点仍保持原引用');
+  assert.equal(historyEl.children.length, 53);
+});
+
+test("X-02 capturePage 通过 captureProgress Port 接收进度并在成功/失败时安全 disconnect；connect 失败回退 runtime.onMessage", async () => {
+  // 1) 正常 Port 接收进度 + 完成后 disconnect
+  {
+    const env = makeEnv({ storage: { includeImages: false } });
+    const events = [];
+    const portListeners = [];
+    let disconnected = 0;
+    env.chrome.tabs.connect = (tabId, info) => {
+      events.push({ op: 'connect', tabId, name: info && info.name });
+      return {
+        onMessage: { addListener(fn) { portListeners.push(fn); } },
+        disconnect() { disconnected++; events.push({ op: 'disconnect' }); },
+      };
+    };
+    let resolveCapture;
+    env.chrome.tabs.sendMessage = (tabId, msg) => {
+      events.push({ op: 'sendMessage', tabId, action: msg.action });
+      return new Promise((r) => { resolveCapture = r; });
+    };
+    const win = await bootPopup(env);
+    const pending = win.capturePage('full');
+    await new Promise((r) => setTimeout(r, 0));
+
+    assert.deepEqual(events[0], { op: 'connect', tabId: 1, name: 'captureProgress' }, '先建 captureProgress Port');
+    assert.deepEqual(events[1], { op: 'sendMessage', tabId: 1, action: 'capture' }, '再发 capture 请求');
+    assert.equal(portListeners.length, 1, '监听了 port.onMessage');
+
+    portListeners[0]({ action: 'captureProgress', stage: 'images', detail: { done: 3, total: 10 } });
+    assert.match(win.document.getElementById('captureStatusText').textContent, /内嵌图片 3\/10/, 'Port 进度直达状态徽章');
+    assert.match(win.panelUiOf(win.panelTabId).progs.capture.history.join('\n'), /内嵌图片 3\/10/, 'Port 进度记入历史');
+    assert.equal(disconnected, 0, '抓取进行中未提前断开');
+
+    resolveCapture({ success: true, data: FIXTURE });
+    await pending;
+    assert.equal(disconnected, 1, '抓取完成后在 finally 安全断开 Port');
+  }
+
+  // 2) sendMessage 抛错时 finally 同样安全 disconnect（即使 disconnect 自身抛错也不影响失败处理）
+  {
+    const env = makeEnv({ storage: {} });
+    let disconnected = 0;
+    env.chrome.tabs.connect = () => ({
+      onMessage: { addListener() {} },
+      disconnect() { disconnected++; throw new Error('port already closed'); },
+    });
+    env.chrome.tabs.sendMessage = async () => { throw new Error('Receiving end does not exist'); };
+    const win = await bootPopup(env);
+    const res = await win.capturePage('full');
+    assert.equal(res, null);
+    assert.equal(disconnected, 1, '失败路径也在 finally 调用 disconnect 并吞掉其异常');
+  }
+
+  // 3) tabs.connect 抛错时仍能完成抓取，且 runtime.onMessage 回退通道保持可用
+  {
+    const env = makeEnv({ storage: {} });
+    env.chrome.tabs.connect = () => { throw new Error('tab not ready'); };
+    let resolveCapture;
+    env.chrome.tabs.sendMessage = () => new Promise((r) => { resolveCapture = r; });
+    const win = await bootPopup(env);
+    const pending = win.capturePage('full');
+    await new Promise((r) => setTimeout(r, 0));
+    for (const fn of env.runtimeListeners) fn({ action: 'captureProgress', stage: 'styles', detail: { done: 2, total: 4 } }, {}, () => {});
+    assert.match(win.document.getElementById('captureStatusText').textContent, /内联样式表 2\/4/, 'runtime.onMessage 回退通道正常');
+    resolveCapture({ success: true, data: FIXTURE });
+    const data = await pending;
+    assert.ok(data, 'connect 抛错不阻断抓取');
+  }
 });
 
 // ---- 标题栏极简 Toast（2026-09-24 用户需求）：抓取/AI 摘要的状态栏改为标题栏内 Toast，

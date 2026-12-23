@@ -516,3 +516,35 @@ test('U-04 injectPreviewBase 快路径：仅检查头部（</head> 之前或前 
   const out4 = win.injectPreviewBase(hugeBody, 'https://a.test/');
   assert.ok(out4.startsWith('<html><head><base href="https://a.test/"></head><body>'), '大文档头部快路径注入成功');
 });
+
+// ---- U-05：侧栏切回失败态 tab 时 applyPanelUiState 一次性恢复历史；切到正常 tab 不动 history DOM ----
+
+test('U-05 切回失败态 tab 时用 DocumentFragment 一次性渲染历史；切到非失败 tab 隐藏详情盒且不重建 history', async () => {
+  const env = makeEnv({ htmlText: readExtFile('sidepanel.html'), activeTabId: 1 });
+  const win = await bootSidepanel(env);
+  const historyEl = win.document.getElementById('captureProgressHistory');
+
+  // tab1 抓取经历多次进度后失败
+  win.startCaptureProgress('full', 1);
+  win.handleCaptureProgress('images', { done: 1, total: 2 }, 1);
+  win.handleCaptureProgress('images', { done: 2, total: 2 }, 1);
+  win.finalizeCaptureProgress('抓取失败', { failed: true }, 1);
+  assert.equal(win.document.getElementById('captureProgress').style.display, 'block');
+  assert.equal(historyEl.children.length, 3, 'tab1 失败后渲染 3 行历史');
+
+  const appendCalls = [];
+  const origAppend = historyEl.appendChild.bind(historyEl);
+  historyEl.appendChild = (node) => { appendCalls.push(node.nodeType); return origAppend(node); };
+
+  // 切到未失败的 tab2：详情盒隐藏，不触发 history 重建
+  await fireActivated(env, 2);
+  assert.equal(win.document.getElementById('captureProgress').style.display, 'none', 'tab2 隐藏失败详情盒');
+  assert.equal(appendCalls.length, 0, '切到非失败 tab 不调用 appendChild');
+
+  // 切回失败态 tab1：通过 DocumentFragment 一次性恢复历史
+  await fireActivated(env, 1);
+  assert.equal(win.document.getElementById('captureProgress').style.display, 'block', '切回 tab1 重新显示失败详情盒');
+  assert.equal(appendCalls.length, 1, '切回失败 tab 仅一次 appendChild');
+  assert.equal(appendCalls[0], win.Node.DOCUMENT_FRAGMENT_NODE, '使用 DocumentFragment 一次性提交');
+  assert.equal(historyEl.children.length, 3, '全部 3 行历史完整恢复');
+});

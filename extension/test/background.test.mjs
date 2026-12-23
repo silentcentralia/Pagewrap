@@ -273,15 +273,57 @@ test("Firefox: action.onClicked → sidebarAction.open()（无 default_popup 时
   assert.equal(opened, 1, 'onClicked 触发 sidebarAction.open()');
 });
 
-test("Chrome（无 browser 全局）: 不注册 action.onClicked，改由 setPanelBehavior 开侧栏", () => {
+test("Chrome（无 browser 全局）: 不注册 action.onClicked，setPanelBehavior 仅在 onInstalled / onStartup 调用（U-09）", () => {
   const env = makeEnv({});
   let setPanelBehaviorCalls = 0;
   env.chrome.sidePanel = {
     setPanelBehavior: async () => { setPanelBehaviorCalls++; },
   };
   loadBackground(env);
-  assert.equal(setPanelBehaviorCalls, 1, 'Chrome 下调用 setPanelBehavior（action 图标点击开侧栏）');
+  assert.equal(setPanelBehaviorCalls, 0, '冷启动顶层不调用 setPanelBehavior（避免每次 SW 唤醒都发 IPC）');
   assert.equal(typeof env.window.browser, 'undefined', 'Chrome 无 browser 全局，Firefox onClicked 分支不注册');
+  assert.equal(env.onInstalledListeners.length, 1, '注册了 onInstalled');
+  assert.equal(env.onStartupListeners.length, 1, '注册了 onStartup');
+  env.onInstalledListeners[0]({ reason: 'install' });
+  assert.equal(setPanelBehaviorCalls, 1, 'onInstalled 内调用 setPanelBehavior');
+  env.onStartupListeners[0]();
+  assert.equal(setPanelBehaviorCalls, 2, 'onStartup 内调用 setPanelBehavior');
+});
+
+test("U-09 SW 不注册 storage.onChanged，右键菜单每次按需直读存储最新配置", async () => {
+  const env = makeEnv({ storage: { serverUrl: 'https://first.test', includeImages: false, authToken: 'TOK1' } });
+  loadBackground(env);
+  assert.equal(env.storageChangedListeners.length, 0, 'background.js 不注册 storage.onChanged（避免无关存储写入唤醒 SW）');
+
+  const sentMsgs = [];
+  const uploadedUrls = [];
+  const uploadedTokens = [];
+  env.window.chrome.tabs.sendMessage = (id, m, cb) => {
+    sentMsgs.push(m);
+    if (cb) cb({ success: true, data: { title: 't', html: '<p>x</p>' } });
+  };
+  env.window.fetch = async (url, init) => {
+    uploadedUrls.push(String(url));
+    uploadedTokens.push(init && init.headers ? init.headers.Authorization : null);
+    return { ok: true, status: 200, json: async () => ({ shareUrl: 'https://share.test/1' }) };
+  };
+
+  await env.contextMenuClickListeners[0]({ menuItemId: 'sharePage' }, { id: 1 });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(sentMsgs[0].includeImages, false);
+  assert.equal(uploadedUrls[0], 'https://first.test/api/share');
+  assert.equal(uploadedTokens[0], 'Bearer TOK1');
+
+  // 直接修改存储且不触发任何 storage.onChanged：下次右键菜单应立刻读到最新配置
+  env.storageMap.set('includeImages', true);
+  env.storageMap.set('serverUrl', 'https://second.test');
+  env.storageMap.set('authToken', 'TOK2');
+
+  await env.contextMenuClickListeners[0]({ menuItemId: 'sharePage' }, { id: 2 });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(sentMsgs[1].includeImages, true, '按需直读最新 includeImages');
+  assert.equal(uploadedUrls[1], 'https://second.test/api/share', '按需直读最新 serverUrl');
+  assert.equal(uploadedTokens[1], 'Bearer TOK2', '按需直读最新 authToken');
 });
 
 // ---- 2026-09-21 修复：右键菜单 includeImages / 菜单重建 / 通知 iconUrl ----
