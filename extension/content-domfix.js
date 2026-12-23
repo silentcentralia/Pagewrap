@@ -147,10 +147,15 @@ function recontainAbsoluteMedia(doc) {
 
 // 「height 声明为 100% / inherit」在声明块里的识别（属性边界防误匹配 min-height / line-height）：
 // 仅匹配独立属性 height，且值为此二者。
-const HEIGHT_PCT_RE = /(?:^|;)\s*height\s*:\s*(?:100%|inherit)\s*(?:;|$)/i;
+const HEIGHT_PCT_RE = /(?:^|;)\s*height\s*:\s*(?:100%|inherit)\s*(?:!important\s*)?(?:;|$)/i;
 // height 声明为"确定长度"（px/rem/em/vh 等具体单位，含无单位的 0）——这类东西能给后代的
 // height:100% 提供可解析的 containing block 高度，判定"链已闭合"时用之。
 const HEIGHT_CONCRETE_RE = /^-?(?:\d+(?:\.\d+)?|\.\d+)(?:px|rem|em|ex|ch|vw|vh|vmin|vmax|cm|mm|in|pt|pc|q)?$/i;
+// C-06：直接定位独立 height: 属性，跳过不含 height 的 multi-MB @font-face / data: 块，避免整段复制与全量正则扫描
+const HEIGHT_PROP_RE = /(?:^|[;{\s])height\s*:/gi;
+const HEIGHT_INLINE_VAL_RE = /(?:^|;)\s*height\s*:\s*([^;!]+)/i;
+const HEIGHT_PCT_VAL_RE = /^(?:100%|inherit)$/i;
+const CSS_CLASS_RE = /\.([_a-zA-Z][\w-]*)/g;
 
 /**
  * 通用布局重建（百分比高度链族）：打断「height:100%/inherit 在无确定高度祖先的 flex/grid 卡片轨
@@ -170,39 +175,86 @@ const HEIGHT_CONCRETE_RE = /^-?(?:\d+(?:\.\d+)?|\.\d+)(?:px|rem|em|ex|ch|vw|vh|v
  * getComputedStyle 不可用，故纯靠内联样式 + 类名匹配判定，jsdom 与真实浏览器行为一致可测。
  */
 function neutralizeHeightChains(doc) {
+  if (!doc || !doc.body) return;
   const pctCls = new Set();
   const defCls = new Set();
   for (const st of doc.querySelectorAll("style")) {
-    const css = (st.textContent || "").replace(/\/\*[\s\S]*?\*\//g, "");
-    const re = /([^{}]+)\{([^{}]*)\}/g;
+    const raw = st.textContent || "";
+    // 快速跳过完全不含 height 子串的样式表（如纯 @font-face / 颜色变量表），零字符串拷贝
+    if (!raw || !/height/i.test(raw)) continue;
+    const css = raw.includes("/*") ? raw.replace(/\/\*[\s\S]*?\*\//g, "") : raw;
+    HEIGHT_PROP_RE.lastIndex = 0;
     let m;
-    while ((m = re.exec(css)) !== null) {
-      const classes = [...m[1].matchAll(/\.([_a-zA-Z][\w-]*)/g)].map(x => x[1]);
-      if (!classes.length) continue;
-      if (HEIGHT_PCT_RE.test(m[2])) classes.forEach(c => pctCls.add(c));
-      const hm = m[2].match(/(?:^|;)\s*height\s*:\s*([^;!]+)/i);
-      if (hm && HEIGHT_CONCRETE_RE.test(hm[1].trim())) classes.forEach(c => defCls.add(c));
+    while ((m = HEIGHT_PROP_RE.exec(css)) !== null) {
+      const valStart = HEIGHT_PROP_RE.lastIndex;
+      const semi = css.indexOf(";", valStart);
+      const close = css.indexOf("}", valStart);
+      if (close === -1) break;
+      const valEnd = (semi !== -1 && semi < close) ? semi : close;
+      let val = css.slice(valStart, valEnd);
+      const bang = val.indexOf("!");
+      if (bang !== -1) val = val.slice(0, bang);
+      val = val.trim();
+      const isPct = HEIGHT_PCT_VAL_RE.test(val);
+      const isDef = !isPct && HEIGHT_CONCRETE_RE.test(val);
+      if (!isPct && !isDef) continue;
+      // 回溯找所属声明块的 '{'；若先遇到 '}' 则不在声明块内（如 @media 条件），跳过
+      let open = -1;
+      for (let k = m.index; k >= 0; k--) {
+        const ch = css.charCodeAt(k);
+        if (ch === 123) { open = k; break; } // '{'
+        if (ch === 125) break;               // '}'
+      }
+      if (open === -1) continue;
+      let selStart = 0;
+      for (let k = open - 1; k >= 0; k--) {
+        const ch = css.charCodeAt(k);
+        if (ch === 123 || ch === 125) { selStart = k + 1; break; }
+      }
+      const sel = css.slice(selStart, open);
+      if (!sel.includes(".")) continue;
+      const targetSet = isPct ? pctCls : defCls;
+      CSS_CLASS_RE.lastIndex = 0;
+      let cm;
+      while ((cm = CSS_CLASS_RE.exec(sel)) !== null) {
+        targetSet.add(cm[1]);
+      }
     }
   }
-  const hasDefinite = el => {
-    const st = el.getAttribute("style") || "";
-    const hm = st.match(/(?:^|;)\s*height\s*:\s*([^;]+)/i);
-    if (hm && HEIGHT_CONCRETE_RE.test(hm[1].trim())) return true;
-    return (el.getAttribute("class") || "").split(/\s+/).some(c => defCls.has(c));
-  };
-  const isPercentHeight = el => {
-    const st = el.getAttribute("style") || "";
-    if (HEIGHT_PCT_RE.test(st)) return true;
-    return (el.getAttribute("class") || "").split(/\s+/).some(c => pctCls.has(c));
-  };
+  const hasAnyPctCls = pctCls.size > 0;
+  const hasAnyDefCls = defCls.size > 0;
   const walk = (root, ancestorDefinite) => {
-    for (const el of Array.from(root.children)) {
-      const definite = hasDefinite(el);
-      if (isPercentHeight(el) && !ancestorDefinite) {
-        const cur = (el.getAttribute("style") || "").replace(/;\s*$/, "");
+    if (ancestorDefinite || !root) return;
+    const children = root.children;
+    for (let i = 0; i < children.length; i++) {
+      const el = children[i];
+      const st = el.getAttribute("style") || "";
+      let definite = false;
+      let isPct = false;
+      if (st.length >= 8 && (st.includes("height") || (st.includes("H") && /height/i.test(st)))) {
+        if (HEIGHT_PCT_RE.test(st)) {
+          isPct = true;
+        } else {
+          const hm = st.match(HEIGHT_INLINE_VAL_RE);
+          if (hm && HEIGHT_CONCRETE_RE.test(hm[1].trim())) definite = true;
+        }
+      }
+      if ((hasAnyDefCls && !definite) || (hasAnyPctCls && !isPct)) {
+        const cl = el.classList;
+        if (cl && cl.length) {
+          for (let j = 0; j < cl.length; j++) {
+            const c = cl[j];
+            if (!definite && hasAnyDefCls && defCls.has(c)) definite = true;
+            if (!isPct && hasAnyPctCls && pctCls.has(c)) isPct = true;
+            if (definite && isPct) break;
+          }
+        }
+      }
+      if (isPct) {
+        const cur = st.replace(/;\s*$/, "");
         el.setAttribute("style", (cur ? cur + ";" : "") + "height:auto");
       }
-      walk(el, ancestorDefinite || definite);
+      if (!definite) walk(el, false);
     }
   };
   walk(doc.body, false);

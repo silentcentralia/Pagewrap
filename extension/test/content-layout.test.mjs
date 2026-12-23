@@ -199,3 +199,37 @@ test("E2: data:/# 引用不 fetch、原样保留；无 url() 的元素不改写"
   assert.deepEqual(c.getAttribute("style"), "color:red", "无 url() 的元素不改写");
   assert.equal(fetched.length, 0, "不应拉取任何资源");
 });
+
+// ---------------- C-06: neutralizeHeightChains 优化 ----------------
+
+test("N4 (C-06): 含超大 base64 @font-face 的 <style> 快速跳过无关块且仍准确中和高度链，并剪枝确定高度祖先子树", () => {
+  const bigBase64 = "A".repeat(1024 * 1024); // 1MB base64 字体载荷
+  const win = makeWindow(`<!DOCTYPE html><html><head>
+    <style id="no-height">body{color:#222}@font-face{font-family:F1;src:url("data:font/woff2;base64,${bigBase64}")}</style>
+    <style id="with-height">
+      /* .commented-out { height: 100%; } */
+      @font-face{font-family:F2;src:url("data:font/woff2;base64,${bigBase64}")}
+      .pct-card{height:100% !important}
+      .fixed-box{height:240px}
+    </style>
+  </head><body>
+    <div id="unanchored" class="pct-card"><span>a</span></div>
+    <div id="commented" class="commented-out"><span>b</span></div>
+    <div id="fixed" class="fixed-box"><div id="anchored" class="pct-card"><div id="deep"><span>c</span></div></div></div>
+  </body></html>`);
+  const t0 = Date.now();
+  win.neutralizeHeightChains(win.document);
+  const elapsed = Date.now() - t0;
+  assert.ok(elapsed < 500, `2MB base64 style 下 neutralizeHeightChains 应毫秒级完成（实测 ${elapsed}ms）`);
+  assert.ok(STYLE_HAS(win.document.querySelector("#unanchored"), "height:auto"), "无确定祖先的 .pct-card 注入 height:auto");
+  assert.equal(win.document.querySelector("#commented").getAttribute("style"), null, "注释中的规则不误触发");
+  assert.equal(win.document.querySelector("#anchored").getAttribute("style"), null, "确定高度祖先下的 .pct-card 保留不动");
+
+  // 验证 walk 遇到确定高度祖先即剪枝：不再访问其后代节点属性
+  const deep = win.document.querySelector("#deep");
+  let deepTouched = false;
+  const origGetAttr = deep.getAttribute.bind(deep);
+  deep.getAttribute = (name) => { deepTouched = true; return origGetAttr(name); };
+  win.neutralizeHeightChains(win.document);
+  assert.equal(deepTouched, false, "确定高度祖先的子树应立即剪枝，不遍历深层后代");
+});

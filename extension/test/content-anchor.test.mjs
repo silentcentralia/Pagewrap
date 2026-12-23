@@ -254,3 +254,53 @@ test("J6: jumpToAnchor 候选链 + id 优先——死锚点落到候选里第一
   listener({ action: "jumpToAnchor", id: "ws-anc-0", text: "How pain fibers work in the body" }, {}, sendResponse);
   assert.equal(resp && resp.ok, true, "单锚点旧形态兼容");
 });
+
+// ---- C-07: data.paragraphs 截断至 200 字前缀 + findBlockByText / jumpToAnchor 共享 per-jump 缓存 ----
+
+test("P3 (C-07): injectParagraphAnchors 将超长段落截断为 200 字符前缀，且仍可通过 findParagraphByText 前缀匹配回 live 段落", () => {
+  const longPara = "这是一个用于验证段落锚点截断优化的超长正文段落，前两百字足以在页面中唯一标识该段落。".repeat(15);
+  assert.ok(longPara.length > 500, "前置：原始段落远超 200 字符");
+  const { win, doc } = makeDoc(`<!DOCTYPE html><html><head><title>t</title></head><body>
+    <p>${longPara}</p>
+    <p>短段落原样保留。</p>
+  </body></html>`);
+  const ps = plain(win.injectParagraphAnchors(doc));
+  assert.equal(ps.length, 2);
+  assert.equal(ps[0].text.length, 200, "超长段落 text 应截断至 200 字符");
+  assert.equal(ps[0].text, longPara.slice(0, 200), "截断内容为规范化前 200 字符前缀");
+  assert.equal(ps[1].text, "短段落原样保留。", "短段落不受截断影响");
+  // 截断后的 200 字符前缀仍能命中 live 页完整段落（pass 2 前缀匹配）
+  const matched = win.findParagraphByText(doc, ps[0].text);
+  assert.equal(matched, doc.querySelector("p"), "200 字截断前缀仍精准命中原段落");
+});
+
+test("J7 (C-07): jumpToAnchor 候选链共享 per-jump 缓存，同一 selector 全页仅 querySelectorAll 一次（非 N×3 次）", () => {
+  const paras = Array.from({ length: 10 }, (_, i) => `<p>第${i}段正文内容，足够长以触发三级容差扫描检查。</p>`).join("");
+  const { doc, messageListeners } = makeDoc(`<!DOCTYPE html><html><head><title>t</title></head><body>
+    <h2>章节标题一：足够长用于容差检查</h2>
+    ${paras}
+  </body></html>`);
+  const listener = messageListeners[0];
+  const callsBySelector = new Map();
+  const origQsa = doc.body.querySelectorAll.bind(doc.body);
+  doc.body.querySelectorAll = (sel) => {
+    callsBySelector.set(sel, (callsBySelector.get(sel) || 0) + 1);
+    return origQsa(sel);
+  };
+
+  // 12 个候选（前 10 个死段落 + 1 个死标题 + 最后 1 个命中段落）
+  const candidates = [];
+  for (let i = 0; i < 10; i++) {
+    candidates.push({ id: `ws-par-dead-${i}`, text: `完全不存在的段落候选文本编号_${i}_足够长触发三轮匹配` });
+  }
+  candidates.push({ id: "ws-anc-dead-0", text: "完全不存在的标题候选文本_足够长触发三轮匹配" });
+  candidates.push({ id: "ws-par-9", text: "第9段正文内容，足够长以触发三级容差扫描检查。" });
+
+  let resp = null;
+  listener({ action: "jumpToAnchor", id: candidates[0].id, candidates }, {}, (r) => { resp = r; });
+  assert.equal(resp && resp.ok, true, "末尾候选命中");
+  const paraCalls = callsBySelector.get("p, li, blockquote, pre, dd") || 0;
+  const headingCalls = callsBySelector.get("h1, h2, h3, h4, h5, h6") || 0;
+  assert.equal(paraCalls, 1, `11 个段落候选只应扫描段落 selector 1 次（实测 ${paraCalls}）`);
+  assert.equal(headingCalls, 1, `标题 selector 只应扫描 1 次（实测 ${headingCalls}）`);
+});

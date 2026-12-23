@@ -15,9 +15,60 @@
  * Content Script - 在网页上下文中运行，负责抓取页面内容
  */
 
-// 抓取取消标志：popup 点「取消」→ onMessage 收到 captureAbort → 置 true；
-// 各阶段并发池/循环读取它短路，停止调度新任务并抛「已取消」。每次抓取开始重置。
+// 抓取取消标志与每轮 AbortController：popup 点「取消」→ onMessage 收到 captureAbort → 置 true 并
+// abort 在途 fetch；各阶段并发池/循环经 isCaptureAborted() / throwIfCaptureAborted() / getCaptureAbortSignal()
+// 询问，停止调度新任务、立即中止挂起网络请求并抛「已取消」。每次抓取开始重置。
 let captureAbortRequested = false; // 模块私有：其它文件经 isCaptureAborted() / throwIfCaptureAborted() 询问
+let captureAbortController = null; // 模块私有：其它文件经 getCaptureAbortSignal() 获取 signal
+
+// X-02：直连 sidepanel 的进度端口（绕过 background.js Service Worker）；无端口时回落 sendMessage
+let captureProgressPort = null;
+if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onConnect && typeof chrome.runtime.onConnect.addListener === 'function') {
+  chrome.runtime.onConnect.addListener((port) => {
+    if (!port || port.name !== 'captureProgress') return;
+    captureProgressPort = port;
+    if (port.onDisconnect && typeof port.onDisconnect.addListener === 'function') {
+      port.onDisconnect.addListener(() => {
+        if (captureProgressPort === port) captureProgressPort = null;
+      });
+    }
+  });
+}
+
+// C-08：styles/images 进度节流间隔（ms）。var 供测试覆盖（如设为 0 测逐项单调递增）。
+var PROGRESS_THROTTLE_MS = 120;
+let lastProgressStage = null;
+let lastProgressSentAt = 0;
+
+function resetCaptureProgressThrottle() {
+  lastProgressStage = null;
+  lastProgressSentAt = 0;
+}
+
+function resetCaptureState() {
+  captureAbortRequested = false;
+  captureAbortController = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  resetCaptureProgressThrottle();
+}
+
+function requestCaptureAbort() {
+  captureAbortRequested = true;
+  if (captureAbortController && !captureAbortController.signal.aborted) {
+    try { captureAbortController.abort(); } catch {}
+  }
+}
+
+/** 获取当前抓取周期的 AbortSignal（供 content-assets.js 接入 fetchWithTimeout，不暴露模块私有变量） */
+function getCaptureAbortSignal() {
+  if (typeof AbortController === 'undefined') return null;
+  if (!captureAbortController) {
+    captureAbortController = new AbortController();
+    if (captureAbortRequested) {
+      try { captureAbortController.abort(); } catch {}
+    }
+  }
+  return captureAbortController.signal;
+}
 
 // 监听来自 popup/background 的消息
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
@@ -29,9 +80,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   }
 
   if (request.action === 'captureAbort') {
-    // popup 点「取消」：把进行中的抓取标记为中止（content script 模块级状态，供当前循环读取）。
+    // popup 点「取消」：把进行中的抓取标记为中止并立即 abort 在途 fetch。
     // 同步响应、不 return true（与 capture 的异步通道区分）。
-    captureAbortRequested = true;
+    requestCaptureAbort();
     sendResponse({ success: true });
     return;
   }
@@ -41,15 +92,17 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     // 其后按大纲顺序列出该死小节里还能解析的锚点）——逐个尝试、命中即滚，镜像分享页 ANCHOR_SCRIPT 的
     // 「向后找第一个可解析锚点」兜底（面板此前清单外 id 直接不发消息 → 点了毫无反应）。
     // 单锚点旧形态（无 candidates）仍兼容。解析见 resolveLiveAnchor（id 优先、文本容差兜底）。
+    // C-07：整条候选链共享一份 per-jump blockCache，同一 selector 全页只扫一次。
     // scroll-margin-top 抵 sticky 悬浮头（原生支持偏移，避免 smooth 滚动中再 scrollBy 打架）。
     // 整条链都解析不到（页面已改版/非抓取页）回 ok:false，面板据此无反应（2026-09-15 用户裁定不回落预览）。
     const chain = Array.isArray(request.candidates) && request.candidates.length
       ? request.candidates
       : [{ id: request.id, text: request.text }];
+    const blockCache = new Map();
     let el = null;
     for (const c of chain) {
       if (!c) continue;
-      el = resolveLiveAnchor(c.id, c.text);
+      el = resolveLiveAnchor(c.id, c.text, blockCache);
       if (el) break;
     }
     if (!el) { sendResponse({ success: true, ok: false }); return; }
@@ -70,16 +123,42 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   }
 });
 
-/**
- * 抓取进度上报：content script 各阶段向 popup/sidepanel 广播增量进度（fire-and-forget）。
- * popup/sidepanel 经 runtime.onMessage 的 captureProgress 分支接到（popup.js 配 handleCaptureProgress）。
- * popup 关闭时 sendMessage 的 promise 会 reject——静默忽略。不回响应、不等待。
- */
-function reportCaptureProgress(stage, detail) {
+function sendCaptureProgressMessage(stage, detail) {
+  const msg = { action: 'captureProgress', stage, detail };
+  if (captureProgressPort) {
+    try {
+      captureProgressPort.postMessage(msg);
+      return;
+    } catch {
+      captureProgressPort = null;
+    }
+  }
   try {
-    const p = chrome.runtime.sendMessage({ action: 'captureProgress', stage, detail });
+    const p = chrome.runtime.sendMessage(msg);
     if (p && typeof p.then === 'function') p.catch(() => {});
   } catch {}
+}
+
+/**
+ * 抓取进度上报：优先经 captureProgress 直连端口投递（X-02，绕过 background.js），
+ * 无端口时回落 chrome.runtime.sendMessage（fire-and-forget）。
+ * C-08：styles/images 高频进度按 PROGRESS_THROTTLE_MS 节流，阶段切换及 done===0 / done===total 必立刻放行。
+ */
+function reportCaptureProgress(stage, detail) {
+  const throttledStage = stage === 'styles' || stage === 'images';
+  const interval = typeof PROGRESS_THROTTLE_MS === 'number' ? PROGRESS_THROTTLE_MS : 120;
+  const now = Date.now();
+  if (throttledStage && interval > 0) {
+    const d = detail && typeof detail === 'object' ? detail : null;
+    const isEdge = !d || d.done === 0 || (typeof d.total === 'number' && d.done === d.total);
+    const stageChanged = stage !== lastProgressStage;
+    if (!stageChanged && !isEdge && (now - lastProgressSentAt) < interval) {
+      return;
+    }
+  }
+  lastProgressStage = stage;
+  lastProgressSentAt = now;
+  sendCaptureProgressMessage(stage, detail);
 }
 
 // 已经请求取消则抛出——让抓取以「已取消」结束（丢弃本次结果，popup 显示已取消）。
@@ -100,6 +179,35 @@ function throwIfCaptureAborted() {
  * worker 内单条失败吞掉（对应原串行里 fetch 失败保留远程的语义），不阻塞整池。
  */
 const CAPTURE_CONCURRENCY = 6;
+
+/**
+ * 抓取级共享并发信号量（C-02）：跨 inlineStylesheets / rewriteCssUrls / embedImages /
+ * embedInlineBackgrounds / processImages 共享同一在途上限（默认 CAPTURE_CONCURRENCY = 6），
+ * 防止嵌套 runPool 扇出成 6×4=24 路并发拉爆页面网络与内存。
+ */
+function createConcurrencyLimiter(limit = CAPTURE_CONCURRENCY) {
+  let active = 0;
+  const queue = [];
+  const max = Math.max(1, Number(limit) || CAPTURE_CONCURRENCY);
+  return async function withLimit(fn) {
+    if (active < max) {
+      active++;
+    } else {
+      await new Promise((resolve) => queue.push(resolve));
+    }
+    try {
+      return await fn();
+    } finally {
+      if (queue.length > 0) {
+        const next = queue.shift();
+        next();
+      } else {
+        active--;
+      }
+    }
+  };
+}
+
 async function runPool(items, worker, onProgress, concurrency = CAPTURE_CONCURRENCY) {
   let i = 0, done = 0;
   const total = items.length;
@@ -120,7 +228,7 @@ async function runPool(items, worker, onProgress, concurrency = CAPTURE_CONCURRE
  * 处理抓取请求
  */
 async function handleCapture(mode, includeImages, method) {
-  captureAbortRequested = false; // 每次抓取重置取消标志（上轮取消不影响本轮）
+  resetCaptureState(); // 每次抓取重置取消标志、AbortController 与进度节流状态
   reportCaptureProgress('begin', { mode });
   let data;
   switch (mode) {
@@ -146,10 +254,21 @@ async function handleCapture(mode, includeImages, method) {
       throw new Error('Unknown capture mode: ' + mode);
   }
   // 摘要用的正文纯文本：Readability/自研路径自带清洗后文本（正文已去噪，summarize 输入更好）；
-  // 完整页路径沿用 extractPlainText。selection 的文本由 captureSelection 一次性取得——
-  // 不在此重读 window.getSelection()（抓取耗时数秒，期间用户可能改动/清空选区，会取到另一份文本）。
-  data.text = data.textContent || (mode === 'selection' ? '' : extractPlainText());
-  if (typeof data.textContent === 'string') delete data.textContent; // 临时字段，不随分享上传
+  // selection 的文本由 captureSelection 一次性取得——不在此重读 window.getSelection()；
+  // full 路径延后到下方消毒后的 cdoc 上复用锚点注入同一次 findMainContent(sanitized) 结果（C-05），
+  // 避免在 live DOM 上额外再跑一遍 extractArticleContent() + findMainContent()。
+  let textReady = false;
+  if (typeof data.textContent === 'string') {
+    data.text = data.textContent;
+    delete data.textContent; // 临时字段，不随分享上传
+    textReady = true;
+  } else if (mode === 'selection') {
+    data.text = '';
+    textReady = true;
+  } else if (mode !== 'full') {
+    data.text = extractPlainText();
+    textReady = true;
+  }
   throwIfCaptureAborted();
   // 源头全消毒：DOMPurify 在写库/上传前剥掉脚本、on* 事件属性、javascript: URL、iframe/form/button
   // 等代码执行面（WHOLE_DOCUMENT 保留内联 CSS / 结构）。三种模式统一生效。
@@ -165,6 +284,7 @@ async function handleCapture(mode, includeImages, method) {
     : sanitizeCapturedDocument(data.html);
   // 消毒后补 UTF-8 charset：DOMPurify 默认剥 <meta>（在 captureFullPage 里加会被它抹掉），
   // 必须放在消毒之后——防无 charset HTTP 头/单独打开快照时中文按默认编码乱码（实测标题变 mojibake）。
+  let fullMainEl = null;
   if (sanitized && sanitized.nodeType === 9) {
     try {
       ensureCharsetMeta(sanitized);
@@ -176,6 +296,7 @@ async function handleCapture(mode, includeImages, method) {
       if (mode === 'full') {
         try {
           const mc = findMainContent(sanitized);
+          fullMainEl = mc;
           if (mc && mc !== sanitized.body &&
               (mc.querySelector("h1, h2, h3, h4, h5, h6") || mc.querySelectorAll("p, li, blockquote, pre, dd").length >= 3)) {
             root = mc;
@@ -185,9 +306,21 @@ async function handleCapture(mode, includeImages, method) {
       data.headings = injectHeadingAnchors(sanitized, root);       // 标题锚点注入 + heading 清单（F36）
       data.paragraphs = injectParagraphAnchors(sanitized, root);   // 段落锚点注入 + 段落清单（F36 迭代三）
     } catch (e) { /* charset/锚点补全失败不阻断（仅乱码风险，非功能性故障） */ }
+    if (!textReady) {
+      try {
+        const fallbackBody = sanitized.body || sanitized.documentElement;
+        if (fullMainEl || fallbackBody) {
+          data.text = extractPlainText(fullMainEl || fallbackBody, fallbackBody);
+          textReady = true;
+        }
+      } catch (_) { /* 下方兜底 */ }
+    }
     data.html = sanitized.documentElement ? sanitized.documentElement.outerHTML : '';
   } else if (typeof sanitized === 'string') {
     data.html = sanitized;
+  }
+  if (!textReady) {
+    data.text = extractPlainText();
   }
   // 补回 doctype：outerHTML 序列化会丢掉文档类型声明，浏览器按 quirks mode 渲染快照——
   // quirks 下 height:100% 相对视口解析，正是本文件一堆「剥脚本后高度爆炸」修复要对抗的同一类风险；

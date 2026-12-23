@@ -36,12 +36,17 @@ async function captureFullPage(includeImages, opts = null) {
   const baseUrl = document.baseURI;
   const budget = createBudget(rawHtml);
   throwIfCaptureAborted(); // serialize/克隆这段同步可能耗时，期间取消 → 在此立即中止，不浪费后续 Fetch
-  await inlineStylesheets(doc, baseUrl, budget); // 内部经 runPool 报 styles k/total
-  throwIfCaptureAborted();
+  const fetchCtx = createAssetFetchContext();
   const trustedAssets = includeImages ? createTrustedAssetRegistry() : null;
-  if (includeImages) {
-    await embedImages(doc, baseUrl, budget, liveSrcs, trustedAssets); // 内部经 runPool 报 images k/N
-    await embedInlineBackgrounds(doc, baseUrl, budget, trustedAssets); // inline style url()（background-image 卡片缩略图等）同内嵌
+  try {
+    await inlineStylesheets(doc, baseUrl, budget, fetchCtx); // 内部经 runPool 报 styles k/total
+    throwIfCaptureAborted();
+    if (includeImages) {
+      await embedImages(doc, baseUrl, budget, liveSrcs, trustedAssets, fetchCtx); // 内部经 runPool 报 images k/N
+      await embedInlineBackgrounds(doc, baseUrl, budget, trustedAssets, fetchCtx); // inline style url()（background-image 卡片缩略图等）同内嵌
+    }
+  } finally {
+    if (fetchCtx && fetchCtx.assetCache) fetchCtx.assetCache.clear();
   }
   throwIfCaptureAborted();
   applyLayoutFixes(doc);

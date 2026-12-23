@@ -70,6 +70,9 @@ function injectHeadingAnchors(doc, root) {
  * 最内层——每个 id 对应元素的 textContent 即其完整文本，live 侧全等匹配最可靠。
  * 空文本跳过；源页自带合法 id 的保留。
  */
+// C-07：段落锚点存有界前缀（200 字足够唯一标识与前缀匹配，避免长页把整文文本在 data.paragraphs 中再传一遍）
+const PARAGRAPH_ANCHOR_MAX_LEN = 200;
+
 function injectParagraphAnchors(doc, root) {
   const scope = root || (doc && doc.body) || null;
   const paragraphs = [];
@@ -77,8 +80,9 @@ function injectParagraphAnchors(doc, root) {
   const LEGAL_ID = /^[A-Za-z0-9_-]+$/;
   scope.querySelectorAll("p, li, blockquote, pre, dd").forEach(el => {
     if (el.querySelector("p, li, blockquote, pre, dd")) return; // 含内层块的容器不收，内层自己收
-    const text = (el.textContent || "").replace(/\s+/g, " ").trim();
-    if (!text) return;
+    const norm = (el.textContent || "").replace(/\s+/g, " ").trim();
+    if (!norm) return;
+    const text = norm.length > PARAGRAPH_ANCHOR_MAX_LEN ? norm.slice(0, PARAGRAPH_ANCHOR_MAX_LEN) : norm;
     let id = el.getAttribute("id");
     if (!id || !LEGAL_ID.test(id)) {
       id = "ws-par-" + paragraphs.length;
@@ -99,6 +103,22 @@ function normAnchorText(s) {
 const ANCHOR_FUZZY_MIN = 12;
 
 /**
+ * C-07：预计算每个 selector 下的 [el, normText] 列表；传入 per-jump cache Map 时在整条候选链与三级匹配间复用，
+ * 把 12 候选 × 3 轮 = 36 次全页 DOM 扫描压成最多 1 次/selector。
+ */
+function getNormalizedBlocks(doc, selector, cache) {
+  if (cache && cache.has(selector)) return cache.get(selector);
+  const raw = doc.body.querySelectorAll(selector);
+  const list = new Array(raw.length);
+  for (let i = 0; i < raw.length; i++) {
+    const el = raw[i];
+    list[i] = [el, normAnchorText(el.textContent)];
+  }
+  if (cache) cache.set(selector, list);
+  return list;
+}
+
+/**
  * 按抓取时存的原文文本在 doc 里找目标块（标题/段落共用，selector 决定集合）。三级匹配：
  *   ① 全等（空白归一化后）：最可靠，取文档序第一个（与 inject*Anchors 的注入序一致）；
  *   ② 双向前缀（两侧都 ≥12 字）：覆盖「清单比 live 长」与「live 比清单长」两个方向；
@@ -111,39 +131,39 @@ const ANCHOR_FUZZY_MIN = 12;
  * 全等恒不成立。段落一直有这套兜底（所以小结照跳），标题此前只做全等 → 译文页上标题几乎必然点不动。
  * 找不到返回 null（面板据此无反应，不回落预览快照）。
  */
-function findBlockByText(doc, selector, text) {
+function findBlockByText(doc, selector, text, cache = null) {
   if (!doc || !doc.body || typeof text !== "string") return null;
   const target = normAnchorText(text);
   if (target.length < 2) return null;
-  const blocks = doc.body.querySelectorAll(selector);
-  for (const el of blocks) {
-    if (normAnchorText(el.textContent) === target) return el;
+  const blocks = getNormalizedBlocks(doc, selector, cache);
+  for (let i = 0; i < blocks.length; i++) {
+    if (blocks[i][1] === target) return blocks[i][0];
   }
   if (target.length < ANCHOR_FUZZY_MIN) return null;
-  for (const el of blocks) {
-    const t = normAnchorText(el.textContent);
+  for (let i = 0; i < blocks.length; i++) {
+    const t = blocks[i][1];
     // 两侧都要 ≥12 字符才比前后缀：空文本块（t=""）会让 target.startsWith("") 恒真，
     // 把任何未命中都配到第一个空块上；短装饰文本（"更多"之类）同理防误配。
-    if (t.length >= ANCHOR_FUZZY_MIN && (t.startsWith(target) || target.startsWith(t))) return el;
+    if (t.length >= ANCHOR_FUZZY_MIN && (t.startsWith(target) || target.startsWith(t))) return blocks[i][0];
   }
-  for (const el of blocks) {
-    const t = normAnchorText(el.textContent);
-    if (t.length >= ANCHOR_FUZZY_MIN && (t.includes(target) || target.includes(t))) return el;
+  for (let i = 0; i < blocks.length; i++) {
+    const t = blocks[i][1];
+    if (t.length >= ANCHOR_FUZZY_MIN && (t.includes(target) || target.includes(t))) return blocks[i][0];
   }
   return null;
 }
 
 /** 面板大纲标题跳转（F36）：live DOM 里按原文标题文本找 h1–h6（容差匹配见 findBlockByText）。 */
-function findHeadingByText(doc, text) {
-  return findBlockByText(doc, "h1, h2, h3, h4, h5, h6", text);
+function findHeadingByText(doc, text, cache = null) {
+  return findBlockByText(doc, "h1, h2, h3, h4, h5, h6", text, cache);
 }
 
 /**
  * 面板大纲段落跳转（F36 迭代三）：live DOM 里按「抓取时存的段落原文」找文本块（p/li/blockquote/pre/dd，
  * 与 injectParagraphAnchors 同一集合）。匹配规则与标题共用（findBlockByText）。
  */
-function findParagraphByText(doc, text) {
-  return findBlockByText(doc, "p, li, blockquote, pre, dd", text);
+function findParagraphByText(doc, text, cache = null) {
+  return findBlockByText(doc, "p, li, blockquote, pre, dd", text, cache);
 }
 
 /**
@@ -153,15 +173,15 @@ function findParagraphByText(doc, text) {
  *   ② 否则按抓取时的原文文本做容差匹配，按 id 前缀分发到标题/段落两套集合。
  * 解析不到返回 null：调用方继续试候选链里的下一个锚点，全失败才回 ok:false（面板无反应）。
  */
-function resolveLiveAnchor(id, text) {
+function resolveLiveAnchor(id, text, cache = null) {
   const key = String(id == null ? "" : id);
   if (!key) return null;
   const byId = document.getElementById(key);
   if (byId) return byId;
   if (typeof text !== "string" || !text) return null;
   return key.startsWith("ws-par-")
-    ? findParagraphByText(document, text)
-    : findHeadingByText(document, text);
+    ? findParagraphByText(document, text, cache)
+    : findHeadingByText(document, text, cache);
 }
 
 /** 读 live 元素的计算字号（jsdom 对 % 不水解，只认 px 值；真实浏览器恒返回水解后的 px）。返回 px 数或 0。 */
