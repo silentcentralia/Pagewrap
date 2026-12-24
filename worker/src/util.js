@@ -659,6 +659,46 @@ export function renderMarkdown(text) {
 }
 
 /**
+ * 归一化大纲里偶发漏写 `#` 的锚点链接（如 `## [标题](ws-anc-0)` / `## [标题](h-add-more-agents)`），
+ * 与 extension/popup-render.js 同源（跨文件守卫测试盯住）：只动白名单 `[A-Za-z0-9_-]+`，跳过围栏与行内反引号。
+ */
+function normalizeOutlineAnchors(text) {
+  const s = String(text == null ? '' : text);
+  if (!s || !s.includes('](')) return s;
+  const BARE_LINK_RE = /\[([^\]]+)\]\(\s*(#?)\s*([A-Za-z0-9_-]+)\s*\)/g;
+  const WHOLE_BULLET_RE = /^\s*(?:[-*]|\d+\.)\s+\[[^\]]+\]\(\s*#?\s*[A-Za-z0-9_-]+\s*\)\s*[。.]?\s*$/;
+  const WS_ID_RE = /^ws-(?:anc|par)-/;
+  const lines = s.split('\n');
+  let inCode = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^\s*```/.test(line)) { inCode = !inCode; continue; }
+    if (inCode || !line.includes('](')) continue;
+    const isHeading = /^\s*#{1,6}\s+/.test(line);
+    const isWholeBullet = !isHeading && WHOLE_BULLET_RE.test(line);
+    const parts = line.split(/(`[^`]*`)/);
+    let changed = false;
+    for (let pi = 0; pi < parts.length; pi += 2) {
+      const seg = parts[pi];
+      if (!seg || !seg.includes('](')) continue;
+      const next = seg.replace(BARE_LINK_RE, (whole, label, hash, id, offset) => {
+        if (hash === '#' && whole === `[${label}](#${id})`) return whole;
+        const prevCh = offset > 0 ? seg[offset - 1] : '';
+        if (/[A-Za-z0-9_$]/.test(prevCh)) return whole;
+        if (hash === '#' || WS_ID_RE.test(id) || isHeading || isWholeBullet) {
+          changed = true;
+          return `[${label}](#${id})`;
+        }
+        return whole;
+      });
+      if (next !== seg) parts[pi] = next;
+    }
+    if (changed) lines[i] = parts.join('');
+  }
+  return lines.join('\n');
+}
+
+/**
  * 按字段格式渲染单个值。未知格式回退通用文本；值为 null 返回空串。
  */
 export function renderField(value, format) {
@@ -676,7 +716,7 @@ export function renderField(value, format) {
     case "outline": {
       // 2026-09-10 起大纲默认是 Markdown 字符串（## 分级标题 + "- " 小结），直接走 Markdown 渲染。
       // 数组分支只服务存量分享与仍回传 {title,children} 的旧模型（两个分支同挂引导线，字段外观不分裂）。
-      if (!Array.isArray(value)) return `<div style="font-size:13px;line-height:1.7;color:var(--text-1);${OUTLINE_RAIL}">${renderMarkdown(String(value))}</div>`;
+      if (!Array.isArray(value)) return `<div style="font-size:13px;line-height:1.7;color:var(--text-1);${OUTLINE_RAIL}">${renderMarkdown(normalizeOutlineAnchors(String(value)))}</div>`;
       // 第一层级(顶层)节点标题加粗，便于扫结构；子级保持常规字重（2026-08-31）。
       // 每个嵌套的 <ul>（depth ≥ 1）自带一条引导线，颜色按深度取色阶——与 Markdown 分支同一套，
       // 存量分享里的大纲不因为换了数据形态就换外观。

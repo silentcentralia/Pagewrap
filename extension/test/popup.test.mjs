@@ -2368,3 +2368,42 @@ test('F36 面板跳转 v5: 被点标题锚点带原文文本（容差匹配修�
   assert.equal(sent2.length, 1, '发了消息');
   assert.equal(scrolled, 0, 'ok:false → 面板无反应');
 });
+
+test('F36 大纲渲染兜底：缺 # 的大纲标题/小结（ws-anc-0 / 源页 id）渲染为可点击锚点且不裸露原始方括号，且可触发跳转', async () => {
+  const env = makeEnv({ storage: {} });
+  const win = await bootPopup(env);
+  win.currentCapture = {
+    title: 't', url: 'u', text: 'x',
+    headings: [
+      { id: 'ws-anc-0', level: 1, text: 'Earendil introduces Pi Roam' },
+      { id: 'h-add-more-agents', level: 2, text: 'Pi Roam: A collaboration platform' },
+    ],
+    paragraphs: [{ id: 'ws-par-0', text: 'Pi Roam lets multiple users collaborate.' }],
+  };
+  const sent = stubTabs(win);
+  const md = [
+    '## [Earendil 推出 Pi Roam](ws-anc-0)',
+    '- 无链接小结应继承章节锚点',
+    '## [Pi Roam：长期运行智能体的协作平台](h-add-more-agents)',
+    '- [小结缺井号](ws-par-0)',
+    '- 恶意输入 [x](javascript:alert(1)) 与代码 handlers[k](v)',
+  ].join('\n');
+  const html = win.renderField(md, 'outline');
+  assert.match(html, /<h2[^>]*><a href="#ws-anc-0" style="color:inherit;text-decoration:underline">Earendil 推出 Pi Roam<\/a><\/h2>/, '缺 # 的 ws-anc-0 标题渲染为可点链接');
+  assert.match(html, /<h2[^>]*><a href="#h-add-more-agents" style="color:inherit;text-decoration:underline">Pi Roam：长期运行智能体的协作平台<\/a><\/h2>/, '缺 # 的源页 id 标题渲染为可点链接');
+  assert.ok(!html.includes('(ws-anc-0)') && !html.includes('(h-add-more-agents)'), '不再裸露原始 Markdown 括号语法');
+  assert.ok(html.includes('<li><a href="#ws-anc-0" style="color:inherit;text-decoration:underline">无链接小结应继承章节锚点</a></li>'), '标题补齐 # 后 curAnchor 正常工作');
+  assert.ok(html.includes('<li><a href="#ws-par-0" style="color:inherit;text-decoration:underline">小结缺井号</a></li>'), '缺 # 的小结同样渲染为可点链接');
+  assert.ok(!html.includes('javascript:alert(1)"'), '注入向量不产生链接');
+  assert.ok(html.includes('handlers[k](v)'), '普通代码片段不被误判为锚点链接');
+
+  // 挂进面板后点击源页 id 标题可正常触发 live jumpToAnchor
+  renderOutline(win, md);
+  const a = win.document.querySelector('#summaryFields a[href="#h-add-more-agents"]');
+  assert.ok(a, '面板 DOM 中存在可点击的 #h-add-more-agents 标题链接');
+  a.dispatchEvent(new win.MouseEvent('click', { bubbles: true, cancelable: true }));
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(sent.length, 1, '点击补齐后的标题链接触发 jumpToAnchor');
+  assert.equal(sent[0].msg.id, 'h-add-more-agents');
+  assert.equal(sent[0].msg.text, 'Pi Roam: A collaboration platform');
+});

@@ -1252,9 +1252,10 @@ test('L-03 buildCombinedPrompt & combinedMessages: 静态指令与 JSON shape �
   assert.ok(idxParasBlock < idxPageContent, '动态锚点在页面正文之前（所有动态内容集中在末尾）');
 
   // 两个完全不同的页面共享完全一致的长静态前缀（至少覆盖到动态锚点区起点）
-  const dynamicStart = p1.indexOf('\n\nHeading anchors (format: id | level | heading text):\n- ws-anc-0');
+  const dynamicStart = p1.indexOf('\n\nHeading anchors (format: id | level | heading text; link as [heading](#id)):\n- ws-anc-0');
   assert.ok(dynamicStart > 1500, `静态前缀足够长以触发 KV 缓存（实际 ${dynamicStart} 字符）`);
   assert.equal(p1.slice(0, dynamicStart), p2.slice(0, dynamicStart), '不同页面共享逐字一致的静态前缀');
+  assert.ok(p1.includes('Paragraph anchors (format: id | first characters of the paragraph; link as [bullet](#id)):'), '动态段落锚点区同样提示 #id 链接语法');
 
   // combinedMessages 同样把 Output JSON shape（及 hard 规则）放进静态前缀
   const m1 = env.window.LLMPrompt.combinedMessages(
@@ -1269,9 +1270,54 @@ test('L-03 buildCombinedPrompt & combinedMessages: 静态指令与 JSON shape �
   );
   const u1 = m1[1].content, u2 = m2[1].content;
   const shapeIdx = u1.indexOf('Output JSON shape:');
-  const dynIdx = u1.indexOf('\n\nHeading anchors (format: id | level | heading text):\n- ws-anc-0');
+  const dynIdx = u1.indexOf('\n\nHeading anchors (format: id | level | heading text; link as [heading](#id)):\n- ws-anc-0');
   assert.ok(shapeIdx > 0 && shapeIdx < dynIdx, 'Output JSON shape 位于动态内容之前');
   assert.equal(u1.slice(0, dynIdx), u2.slice(0, dynIdx), 'combinedMessages 含 schema 的完整静态前缀在两页间逐字一致');
+});
+
+test('F36 大纲锚点修复：模型漏写 #（如 [标题](ws-anc-0) / [标题](h-add-more-agents)）在解析阶段自动补齐为 #id', async () => {
+  const env = makeEnv({});
+  const C = loadClient(env);
+  const rawOutline = [
+    '## [Earendil 推出 Pi Roam](ws-anc-0)',
+    '- [Pi Roam 让多名用户协作构建](#ws-par-0)',
+    '- [小结漏了井号](ws-par-1)',
+    '## [Pi Roam：长期运行智能体的协作平台](h-add-more-agents)',
+    '- [带源页段落 id 且漏井号](p-intro)',
+    '- 详见[某段](p-inline)与普通代码 handlers[key](event) 和 `[code](ws-anc-0)`',
+    '- 外链 [官网](https://example.com) 与注入 [x](javascript:alert(1)) / [x](#a b) / [x](#)',
+    '```',
+    '## [代码块里不改](ws-anc-9)',
+    '```',
+  ].join('\n');
+  env.window.fetch = async () => ({
+    ok: true, status: 200,
+    json: async () => ({ choices: [{ message: { content: JSON.stringify({ summary: 'S', key_points: ['a'], outline: rawOutline }) }, finish_reason: 'stop' }] }),
+  });
+  const r = await C.summarize(CFG, 'text', {
+    headings: [
+      { id: 'ws-anc-0', level: 1, text: 'Earendil introduces Pi Roam' },
+      { id: 'h-add-more-agents', level: 2, text: 'Pi Roam: A collaboration platform' },
+    ],
+    paragraphs: [
+      { id: 'ws-par-0', text: 'first' },
+      { id: 'ws-par-1', text: 'second' },
+      { id: 'p-intro', text: 'intro' },
+      { id: 'p-inline', text: 'inline' },
+    ],
+  });
+  const out = r.fields.outline;
+  assert.ok(out.includes('## [Earendil 推出 Pi Roam](#ws-anc-0)'), '补齐 ws-anc-0 前缺失的 #');
+  assert.ok(out.includes('## [Pi Roam：长期运行智能体的协作平台](#h-add-more-agents)'), '补齐源页标题 id 前缺失的 #');
+  assert.ok(out.includes('- [Pi Roam 让多名用户协作构建](#ws-par-0)'), '已有 # 不重复叠加');
+  assert.ok(out.includes('- [小结漏了井号](#ws-par-1)'), '补齐小结 ws-par-1 缺失的 #');
+  assert.ok(out.includes('- [带源页段落 id 且漏井号](#p-intro)'), '补齐源页段落 id 缺失的 #');
+  assert.ok(out.includes('详见[某段](#p-inline)'), '命中抓取清单的行内锚点也补齐 #');
+  assert.ok(out.includes('handlers[key](event)'), '不误改紧邻 ASCII 标识符的数组调用语法');
+  assert.ok(out.includes('`[code](ws-anc-0)`'), '不改写行内反引号代码');
+  assert.ok(out.includes('[官网](https://example.com)'), 'http 外链保持原样');
+  assert.ok(out.includes('[x](javascript:alert(1))') && out.includes('[x](#a b)') && out.includes('[x](#)'), '非白名单/注入向量原样保留不改写');
+  assert.ok(out.includes('## [代码块里不改](ws-anc-9)'), '围栏代码块内不改写');
 });
 
 // ---- L-05：stripFences 防止 O(n^3) 正则回溯 ----

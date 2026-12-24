@@ -54,6 +54,8 @@
     onStage?.('parse', {});
     const result = LLMParse.parseCombinedResponse(enabled, raw, {
       failReason: finishReason === 'length' ? '输出被长度上限截断' : '',
+      headings: opts.headings,
+      paragraphs: opts.paragraphs,
     });
     onStage?.('done', { llmMs, totalMs: Date.now() - t0, fields: enabled.length });
     return result;

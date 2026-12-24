@@ -167,10 +167,10 @@
 
     const dynamicBlocks = [];
     if (hasHeadings) {
-      dynamicBlocks.push(`Heading anchors (format: id | level | heading text):\n${buildHeadingsBlock(headings)}`);
+      dynamicBlocks.push(`Heading anchors (format: id | level | heading text; link as [heading](#id)):\n${buildHeadingsBlock(headings)}`);
     }
     if (hasParagraphs) {
-      dynamicBlocks.push(`Paragraph anchors (format: id | first characters of the paragraph):\n${buildParagraphBlock(paragraphs)}`);
+      dynamicBlocks.push(`Paragraph anchors (format: id | first characters of the paragraph; link as [bullet](#id)):\n${buildParagraphBlock(paragraphs)}`);
     }
     dynamicBlocks.push(`页面内容：\n${content}`);
     return { staticPart, dynamicPart: dynamicBlocks.join('\n\n') };

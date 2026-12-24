@@ -440,3 +440,31 @@ test("F37 跨文件守卫：表格辅助函数与样式在 popup-render.js 与 w
   assert.equal(w.cell, p.cell, "MD_TABLE_CELL 同源");
   assert.equal(w.sep, p.sep, "分隔行正则同源");
 });
+
+test("F36 大纲渲染兜底：缺 # 的大纲标题/小结在 worker renderField('outline') 中自动渲染为页内锚点链接", () => {
+  const md = [
+    "## [Earendil 推出 Pi Roam](ws-anc-0)",
+    "- 无链接小结应继承章节锚点",
+    "## [Pi Roam：长期运行智能体的协作平台](h-add-more-agents)",
+    "- [小结缺井号](ws-par-0)",
+    "- 恶意 [x](javascript:alert(1)) 与代码 handlers[k](v)",
+  ].join("\n");
+  const html = renderField(md, "outline");
+  assert.match(html, /<h2[^>]*><a href="#ws-anc-0" style="color:inherit;text-decoration:underline">Earendil 推出 Pi Roam<\/a><\/h2>/, "缺 # 的 ws-anc-0 标题渲染为可点链接");
+  assert.match(html, /<h2[^>]*><a href="#h-add-more-agents" style="color:inherit;text-decoration:underline">Pi Roam：长期运行智能体的协作平台<\/a><\/h2>/, "缺 # 的源页 id 标题渲染为可点链接");
+  assert.ok(!html.includes("(ws-anc-0)") && !html.includes("(h-add-more-agents)"), "不再裸露原始 Markdown 括号语法");
+  assert.match(html, /<li[^>]*><a href="#ws-anc-0" style="color:inherit;text-decoration:underline">无链接小结应继承章节锚点<\/a><\/li>/, "标题补齐 # 后 curAnchor 正常工作");
+  assert.match(html, /<li[^>]*><a href="#ws-par-0" style="color:inherit;text-decoration:underline">小结缺井号<\/a><\/li>/, "缺 # 的小结渲染为可点链接");
+  assert.ok(!html.includes('href="javascript:'), "注入向量不产生链接");
+  assert.ok(html.includes("handlers[k](v)"), "不误改代码数组调用");
+});
+
+test("F36 跨文件守卫：normalizeOutlineAnchors 在 popup-render.js 与 worker util.js 逐字同源", async () => {
+  const fs = await import("node:fs");
+  const workerSrc = fs.readFileSync(new URL("../src/util.js", import.meta.url), "utf8");
+  const popupSrc = fs.readFileSync(new URL("../../extension/popup-render.js", import.meta.url), "utf8");
+  const w = workerSrc.match(/function normalizeOutlineAnchors\(text\) \{[\s\S]*?\n\}/);
+  const p = popupSrc.match(/function normalizeOutlineAnchors\(text\) \{[\s\S]*?\n\}/);
+  assert.ok(w && p, "两侧都能定位到 normalizeOutlineAnchors 函数体");
+  assert.equal(w[0], p[0], "normalizeOutlineAnchors 逐字同源");
+});

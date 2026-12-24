@@ -188,6 +188,60 @@
     return bullets.map((l) => l.replace(/^[-*•]\s+|^\d+[.)]\s+/, '').trim()).filter(Boolean);
   }
 
+  /**
+   * 归一化大纲里的锚点链接：模型偶发漏写页内链接的 `#`（例如 `## [标题](ws-anc-0)` 或
+   * `## [标题](h-add-more-agents)`），导致渲染器不识别为锚点链接、原文裸露且无法点击。
+   * 仅匹配合法锚点白名单 `[A-Za-z0-9_-]+`，跳过 ``` 围栏与行内反引号片段，也不改写
+   * 紧跟在 ASCII 标识符后的 `[key](arg)`。
+   */
+  function normalizeOutlineAnchors(text, knownIds) {
+    const s = String(text == null ? '' : text);
+    if (!s || !s.includes('](')) return s;
+    const known = knownIds instanceof Set && knownIds.size ? knownIds : null;
+    const BARE_LINK_RE = /\[([^\]]+)\]\(\s*(#?)\s*([A-Za-z0-9_-]+)\s*\)/g;
+    const WHOLE_BULLET_RE = /^\s*(?:[-*]|\d+\.)\s+\[[^\]]+\]\(\s*#?\s*[A-Za-z0-9_-]+\s*\)\s*[。.]?\s*$/;
+    const WS_ID_RE = /^ws-(?:anc|par)-/;
+    const lines = s.split('\n');
+    let inCode = false;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (/^\s*```/.test(line)) { inCode = !inCode; continue; }
+      if (inCode || !line.includes('](')) continue;
+      const isHeading = /^\s*#{1,6}\s+/.test(line);
+      const isWholeBullet = !isHeading && WHOLE_BULLET_RE.test(line);
+      const parts = line.split(/(`[^`]*`)/);
+      let changed = false;
+      for (let pi = 0; pi < parts.length; pi += 2) {
+        const seg = parts[pi];
+        if (!seg || !seg.includes('](')) continue;
+        const next = seg.replace(BARE_LINK_RE, (whole, label, hash, id, offset) => {
+          if (hash === '#' && whole === `[${label}](#${id})`) return whole;
+          const prevCh = offset > 0 ? seg[offset - 1] : '';
+          if (/[A-Za-z0-9_$]/.test(prevCh)) return whole;
+          if (hash === '#' || (known && known.has(id)) || WS_ID_RE.test(id) || isHeading || isWholeBullet) {
+            changed = true;
+            return `[${label}](#${id})`;
+          }
+          return whole;
+        });
+        if (next !== seg) parts[pi] = next;
+      }
+      if (changed) lines[i] = parts.join('');
+    }
+    return lines.join('\n');
+  }
+
+  function collectAnchorIds(headings, paragraphs) {
+    const ids = new Set();
+    if (Array.isArray(headings)) {
+      for (const h of headings) if (h && h.id) ids.add(String(h.id));
+    }
+    if (Array.isArray(paragraphs)) {
+      for (const p of paragraphs) if (p && p.id) ids.add(String(p.id));
+    }
+    return ids.size ? ids : null;
+  }
+
   function parseFieldValue(outputType, raw) {
     const text = stripFences(raw);
     if (['rich_text', 'markdown', 'text'].includes(outputType)) {
@@ -199,10 +253,10 @@
       return text.slice(0, 20000);
     }
     if (outputType === 'outline') {
-      // 新契约：大纲是 Markdown 字符串，原样透传（不解析结构、不做兜底重排）。
+      // 新契约：大纲是 Markdown 字符串，原样透传（仅补齐偶发漏写的锚点 `#`）。
       // 兼容：弱模型或旧调用仍回传 {title,children} 数组时走旧树形契约，交给树形渲染器。
       const parsed = parseLooseJson(text);
-      if (typeof parsed === 'string') return parsed.slice(0, 20000);
+      if (typeof parsed === 'string') return normalizeOutlineAnchors(parsed.slice(0, 20000));
       const cand = unwrapStructured('outline', parsed);
       if (Array.isArray(cand)) {
         if (!cand.length) return '';
@@ -211,7 +265,7 @@
           return validateField('outline', cand);
         }
       }
-      return text.slice(0, 20000);
+      return normalizeOutlineAnchors(text.slice(0, 20000));
     }
     if (outputType === 'bullet_list') {
       const bullets = markdownListToArray(text);
@@ -278,6 +332,7 @@
       parsed = salvageFields(enabled.map((f) => f.key), text);
       salvaged = parsed !== null;
     }
+    const knownAnchorIds = collectAnchorIds(opts.headings, opts.paragraphs);
     const fields = {}, formats = {}, labels = {};
     for (const f of enabled) {
       formats[f.key] = f.outputType;
@@ -289,7 +344,14 @@
         continue;
       }
       const value = parsed[f.key];
-      fields[f.key] = parseFieldValue(f.outputType, typeof value === 'string' ? value : JSON.stringify(value));
+      let fieldVal = parseFieldValue(f.outputType, typeof value === 'string' ? value : JSON.stringify(value));
+      if (typeof fieldVal === 'string' && (
+        f.outputType === 'outline' ||
+        (typeof f.prompt === 'string' && (f.prompt.includes('{{headings}}') || f.prompt.includes('{{paragraphs}}')))
+      )) {
+        fieldVal = normalizeOutlineAnchors(fieldVal, knownAnchorIds);
+      }
+      fields[f.key] = fieldVal;
     }
     return { fields, formats, labels };
   }
@@ -316,6 +378,7 @@
     unwrapStructured,
     markdownListToArray,
     parseFieldValue,
+    normalizeOutlineAnchors,
     validateField,
     parseCombinedResponse,
     byteLength,
