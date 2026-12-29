@@ -117,7 +117,7 @@ export const OUTPUT_TYPE_HINT = {
   rich_text: '文本',
   outline: 'Markdown 大纲（## 分级标题 + "- " 小结）',
   bullet_list: '要点列表（字符串数组）',
-  task_list: '任务列表（{text,done} 数组）',
+  task_list: '任务列表（JSON 对象数组，每个步骤独立为一项，如 [{"text":"步骤1","done":false},{"text":"步骤2","done":false}]，切勿把多条步骤合并进同一项；确实无任务时返回 []）',
   table: '表格（{columns,rows}）',
   quote_list: '引用列表（{quote,reason} 数组）',
   markdown: 'Markdown 文本',
@@ -148,7 +148,7 @@ export function buildCombinedPromptParts(enabled, content, headings, paragraphs)
   const staticPart = [
     '根据下面的页面内容，生成一个 JSON 对象作为最终输出。对象的每个键对应一个字段，键名与值必须严格匹配字段要求。',
     '',
-    '字段要求（下面列出的每一个字段都必须作为键出现并填写真实、非空的内容——即使某些字段是结构化数据如大纲，也绝不能因为它们的结构大而省略或清空文本类字段）：',
+    '字段要求（下面列出的每一个字段都必须作为键出现并填写真实、非空的内容——即使某些字段是结构化数据如大纲，也绝不能因为它们的结构大而省略或清空文本类字段；仅当某字段自身规则明确允许无匹配项时才可返回空数组 []）：',
     lines.join('\n'),
   ].join('\n');
 
@@ -174,7 +174,7 @@ export const SYSTEM_COMBINED =
   'For each field, follow its instruction: for text-style fields write the result in your own words ' +
   '(do NOT copy or reproduce the source text verbatim, do NOT repeat the field name or schema type); ' +
   'for structured fields extract the data per the schema. ' +
-  'Populate EVERY top-level key listed in the user fields — do NOT omit any key or return an empty string for a text field, even when another field (e.g. an outline) is large and structural. ' +
+  'Populate EVERY top-level key listed in the user fields — do NOT omit any key or return an empty string for a text field, even when another field (e.g. an outline) is large and structural (only return [] when a field instruction explicitly allows an empty array). ' +
   'No markdown fences, no explanation, no surrounding text.';
 
 export function combinedMessages(enabled, content, schema, hard, headings, paragraphs) {

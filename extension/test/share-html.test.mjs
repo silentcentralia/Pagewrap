@@ -118,4 +118,18 @@ test('buildMainShareHtml: 清爽阅读页无固定绿顶栏，支持按 embedSum
   assert.ok(!withoutSummary.includes('id="pagewrap-ai-summary"'));
   assert.ok(!withoutSummary.includes('这是一篇关于架构演进的总结。'));
   assert.ok(withoutSummary.includes('<p>Paragraph</p>'));
+
+  const withEmptyTasks = buildMainShareHtml(articleHtml, {
+    meta: SAMPLE_META,
+    summaryJson: {
+      fields: { summary: '仅有正文摘要', action_items: [] },
+      formats: { summary: 'rich_text', action_items: 'task_list' },
+      labels: { summary: '摘要', action_items: '任务列表' },
+    },
+    title: 'Article',
+    url: 'https://example.com/post',
+    embedSummary: true,
+  });
+  assert.ok(withEmptyTasks.includes('仅有正文摘要'));
+  assert.ok(!withEmptyTasks.includes('任务列表'), '分享页应省略空的任务列表区块');
 });

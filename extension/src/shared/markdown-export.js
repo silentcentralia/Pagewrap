@@ -83,9 +83,17 @@ function renderFieldMarkdown(value, format) {
     case 'outline':
       if (Array.isArray(value)) return renderOutlineTreeMd(value);
       return stripDeadAnchorLinks(String(value)).trim();
-    case 'task_list':
+    case 'task_list': {
       if (!Array.isArray(value) || !value.length) return '';
-      return value.map((item) => `- [${item && item.done ? 'x' : ' '}] ${String((item && item.text) || '').trim()}`).join('\n');
+      const lines = value
+        .map((item) => {
+          const text = typeof item === 'string' ? item.trim() : String((item && item.text) || '').trim();
+          if (!text) return '';
+          return `- [${item && typeof item === 'object' && item.done ? 'x' : ' '}] ${text}`;
+        })
+        .filter(Boolean);
+      return lines.join('\n');
+    }
     case 'table': {
       if (!value || !Array.isArray(value.columns) || !Array.isArray(value.rows) || !value.columns.length) return '';
       const header = `| ${value.columns.map(escapeMdTableCell).join(' | ')} |`;

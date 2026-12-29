@@ -210,8 +210,11 @@ export function renderField(value, format, opts = {}) {
       return `<div style="line-height:1.7">${renderMarkdown(value)}</div>`;
     case 'text':
       return `<div>${esc(value)}</div>`;
-    case 'bullet_list':
-      return `<ul style="line-height:1.7;padding-left:18px">${(Array.isArray(value) ? value : []).map((i) => `<li style="margin:3px 0">${esc(i)}</li>`).join('')}</ul>`;
+    case 'bullet_list': {
+      const list = (Array.isArray(value) ? value : []).map((i) => String(i ?? '').trim()).filter(Boolean);
+      if (!list.length) return '';
+      return `<ul style="line-height:1.7;padding-left:18px">${list.map((i) => `<li style="margin:3px 0">${esc(i)}</li>`).join('')}</ul>`;
+    }
     case 'outline': {
       if (!Array.isArray(value)) {
         return `<div style="line-height:1.7;${OUTLINE_RAIL}">${renderMarkdown(normalizeOutlineAnchors(String(value)))}</div>`;
@@ -222,8 +225,19 @@ export function renderField(value, format, opts = {}) {
       }).join('')}</ul>`;
       return `<div style="${OUTLINE_RAIL}">${walk(value, 0)}</div>`;
     }
-    case 'task_list':
-      return `<ul style="list-style:none;padding-left:2px">${(Array.isArray(value) ? value : []).map((i) => `<li><label><input type="checkbox" disabled${i.done ? ' checked' : ''}> ${esc(i.text)}</label></li>`).join('')}</ul>`;
+    case 'task_list': {
+      const list = (Array.isArray(value) ? value : [])
+        .map((i) => {
+          if (typeof i === 'string') return { text: i.trim(), done: false };
+          if (i && typeof i === 'object') return { text: String(i.text ?? '').trim(), done: !!i.done };
+          return null;
+        })
+        .filter((i) => i && i.text);
+      if (!list.length) {
+        return opts.emptyHint ? `<div style="color:var(--text-3);font-size:12px">${esc(opts.emptyHint)}</div>` : '';
+      }
+      return `<ul style="list-style:none;padding-left:2px">${list.map((i) => `<li><label><input type="checkbox" disabled${i.done ? ' checked' : ''}> ${esc(i.text)}</label></li>`).join('')}</ul>`;
+    }
     case 'table':
       if (!value || !Array.isArray(value.columns) || !Array.isArray(value.rows)) return '';
       return `<table style="border-collapse:collapse;width:100%"><thead><tr>${value.columns.map((c, i) => (
@@ -252,7 +266,11 @@ export function renderFields(s) {
   const { fields, formats, labels } = s || {};
   if (!fields || !Object.keys(fields).length) return '<p style="color:var(--text-3)">无摘要结果</p>';
   return Object.keys(fields).map((k) => {
-    const html = renderField(fields[k], (formats && formats[k]) || 'markdown', { sortable: true });
+    const format = (formats && formats[k]) || 'markdown';
+    const html = renderField(fields[k], format, {
+      sortable: true,
+      emptyHint: format === 'task_list' ? '（本页无明确行动项）' : '',
+    });
     if (!html) return '';
     return `<div style="margin:10px 0"><b style="font-size:1.15em;color:var(--brand-7)">${esc((labels && labels[k]) || k)}</b><div style="margin-top:2px">${html}</div></div>`;
   }).join('');

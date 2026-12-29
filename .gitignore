@@ -53,3 +53,5 @@ ref/
 # 本地草稿/素材（不入库）
 web-share-logo-v2.svg
 项目全文件图解.html
+.archify/
+v2-architecture-plan.md

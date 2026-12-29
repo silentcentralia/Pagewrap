@@ -151,6 +151,9 @@ export function unwrapStructured(outputType, parsed) {
       if (outputType === 'bullet_list' && typeof parsed.result === 'string' && parsed.result.trim()) {
         return parsed.result.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
       }
+      if (outputType === 'task_list' && typeof parsed.result === 'string') {
+        return parsed.result;
+      }
       for (const k of Object.keys(parsed)) if (Array.isArray(parsed[k])) return parsed[k];
     }
   }
@@ -162,6 +165,179 @@ export function markdownListToArray(text) {
   const bullets = lines.filter((l) => /^[-*•]\s+/.test(l) || /^\d+[.)]\s+/.test(l));
   if (!bullets.length) return null;
   return bullets.map((l) => l.replace(/^[-*•]\s+|^\d+[.)]\s+/, '').trim()).filter(Boolean);
+}
+
+const TASK_TRUE_STRINGS = new Set(['true', 'yes', '1', 'done', 'completed', 'checked', 'finished', 'complete', '已完成', '完成', '是', 'x', '✓', '✔']);
+const TASK_TEXT_KEYS = ['text', 'task', 'title', 'content', 'item', 'action', 'description', 'desc', 'todo', 'step', 'name', 'label', 'summary'];
+const TASK_DONE_KEYS = ['done', 'completed', 'checked', 'finished', 'isDone', 'is_done', 'complete', 'status', 'state'];
+const TASK_META_KEYS = new Set([...TASK_DONE_KEYS, 'priority', 'id', 'index', 'order', 'tag', 'tags', 'category', 'type']);
+const TASK_LINE_RE = /^(?:[-*•+]\s+|\d+[.)]\s+|\d+、\s*|[（(]\d+[）)]\s*|\[(?:\s|[xX✓✔])\]\s*\S|[☐☑✅✔⬜]\s*\S)/;
+const TASK_CHECKBOX_PREFIX_RE = /^\[(?:\s|[xX✓✔])\]\s*\S/;
+const TASK_OWN_CHECKBOX_RE = /^(?:[-*•+]\s+|\d+[.)]\s+|\d+、\s*|[（(]\d+[）)]\s*)?(?:\[(?:\s|[xX✓✔])\]|[☐☑✅✔⬜])/;
+const EMPTY_TASK_TEXT_RE = /^(?:null|none|n\/a|nil|empty|\[\]|(?:本页|本文|当前页面?)?(?:暂?无|没有)(?:任何|相关|明确|具体|可执行)?(?:任务|待办|行动项|行动步骤|步骤|操作步骤)?)[。.!！]?$/i;
+
+function parseTaskBool(val) {
+  if (typeof val === 'boolean') return val;
+  if (typeof val === 'number') return val !== 0;
+  if (typeof val === 'string') return TASK_TRUE_STRINGS.has(val.trim().toLowerCase());
+  return false;
+}
+
+function parseTaskString(raw) {
+  let s = String(raw == null ? '' : raw).trim();
+  if (!s) return null;
+  let done = false;
+  s = s.replace(/^(?:[-*•+]\s+|\d+[.)]\s+|\d+、\s*|[（(]\d+[）)]\s*)/, '').trim();
+  const cb = /^\[(\s|[xX✓✔])\]\s*(.*)$/.exec(s);
+  if (cb) {
+    done = cb[1].trim() !== '';
+    s = cb[2].trim();
+  } else if (/^[☑✅✔]\s*/.test(s)) {
+    done = true;
+    s = s.replace(/^[☑✅✔]\s*/, '').trim();
+  } else if (/^[☐⬜]\s*/.test(s)) {
+    done = false;
+    s = s.replace(/^[☐⬜]\s*/, '').trim();
+  }
+  return s ? { text: s, done } : null;
+}
+
+function splitInlineNumbered(s) {
+  const startMatch = /^([（(]?)1([）)]|[.)]\s+|、\s*)/.exec(s);
+  if (!startMatch) return null;
+  const open = startMatch[1];
+  const delimRaw = startMatch[2].trim();
+  const buildMarker = (n) => {
+    if (open) {
+      const escOpen = open === '(' ? '\\(' : '（';
+      const escClose = open === '(' ? '\\)' : '）';
+      return new RegExp(`(?:^|[\\s;；。，,])${escOpen}${n}${escClose}\\s*`, 'g');
+    }
+    if (delimRaw === '、') return new RegExp(`(?:^|[\\s;；。，,])${n}、\\s*`, 'g');
+    const escDelim = delimRaw === '.' ? '\\.' : '\\)';
+    return new RegExp(`(?:^|[\\s;；。，,])${n}${escDelim}\\s+`, 'g');
+  };
+
+  const cuts = [];
+  let cursor = 0;
+  for (let n = 1; n <= 200; n++) {
+    const re = buildMarker(n);
+    re.lastIndex = cursor;
+    const m = re.exec(s);
+    if (!m) break;
+    const startIdx = m.index === 0 ? 0 : m.index + 1;
+    if (n === 1 && startIdx !== 0) break;
+    cuts.push({ start: startIdx, contentStart: m.index + m[0].length });
+    cursor = m.index + m[0].length;
+  }
+  if (cuts.length < 2) return null;
+  const parts = [];
+  for (let i = 0; i < cuts.length; i++) {
+    const end = i + 1 < cuts.length ? cuts[i + 1].start : s.length;
+    const chunk = s.slice(cuts[i].contentStart, end).replace(/[;；]\s*$/, '').trim();
+    if (chunk) parts.push(chunk);
+  }
+  return parts.length >= 2 ? parts : null;
+}
+
+function unescapeLiteralNewlines(s) {
+  if (s.includes('\n') || !/(^|[^\\])\\n/.test(s)) return s;
+  const unescaped = s.replace(/(^|[^\\])\\n/g, '$1\n');
+  const uLines = unescaped.split('\n').map((l) => l.trim()).filter(Boolean);
+  return uLines.length >= 2 ? unescaped : s;
+}
+
+function splitTaskStrings(raw) {
+  let s = unescapeLiteralNewlines(String(raw == null ? '' : raw).trim());
+  if (!s) return [];
+
+  const lines = s.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (lines.length >= 2) {
+    const matched = lines.filter((l) => TASK_LINE_RE.test(l));
+    if (matched.length >= 2) return matched;
+    if (/[:：]$/.test(lines[0]) && lines.length >= 3) return lines.slice(1);
+    return lines;
+  }
+
+  const cbMatches = s.match(/(?:^|\s)(?:[-*•+]\s+)?(?:\[(?:\s|[xX✓✔])\]|[☐☑✅✔⬜])\s*\S/g);
+  if (cbMatches && cbMatches.length >= 2) {
+    const parts = s.split(/(?=(?:^|\s)(?:[-*•+]\s+)?(?:\[(?:\s|[xX✓✔])\]|[☐☑✅✔⬜])\s*\S)/).map((p) => p.trim()).filter(Boolean);
+    if (parts.length >= 2) return parts;
+  }
+
+  const numbered = splitInlineNumbered(s);
+  if (numbered) return numbered;
+
+  if (/^[•·]\s+/.test(s)) {
+    const parts = s.split(/\s+(?=[•·]\s+)/).map((p) => p.trim()).filter(Boolean);
+    if (parts.length >= 2) return parts;
+  }
+
+  return [s];
+}
+
+function parseTaskStringToItems(raw, fallbackDone) {
+  const parts = splitTaskStrings(raw);
+  const out = [];
+  for (const part of parts) {
+    const item = parseTaskString(part);
+    if (!item) continue;
+    const hasOwnCheckbox = TASK_OWN_CHECKBOX_RE.test(part.trim());
+    out.push({
+      text: item.text,
+      done: hasOwnCheckbox ? item.done : (typeof fallbackDone === 'boolean' ? fallbackDone : item.done),
+    });
+  }
+  return out;
+}
+
+export function markdownTaskListToArray(text) {
+  const normalized = unescapeLiteralNewlines(String(text == null ? '' : text).trim());
+  const lines = normalized.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const taskLines = lines.filter((l) => TASK_LINE_RE.test(l));
+  if (!taskLines.length) return null;
+  const items = taskLines.flatMap((l) => parseTaskStringToItems(l));
+  return items.length ? items : null;
+}
+
+function normalizeTaskItems(x) {
+  if (typeof x === 'string') return parseTaskStringToItems(x);
+  if (Array.isArray(x)) {
+    if (!x.length || typeof x[0] !== 'string') return [];
+    const fallbackDone = x.length >= 2 && x[1] != null ? parseTaskBool(x[1]) : undefined;
+    return parseTaskStringToItems(x[0], fallbackDone);
+  }
+  if (!x || typeof x !== 'object') return [];
+
+  let rawText = '';
+  for (const k of TASK_TEXT_KEYS) {
+    if (typeof x[k] === 'string' && x[k].trim()) {
+      rawText = x[k];
+      break;
+    }
+  }
+  if (!rawText) {
+    for (const [k, v] of Object.entries(x)) {
+      if (TASK_META_KEYS.has(k)) continue;
+      if (typeof v === 'string' && v.trim()) {
+        rawText = v;
+        break;
+      }
+    }
+  }
+  if (!rawText) return [];
+
+  let hasExplicitDone = false;
+  let rawDone;
+  for (const k of TASK_DONE_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(x, k) && x[k] != null) {
+      hasExplicitDone = true;
+      rawDone = x[k];
+      break;
+    }
+  }
+  const fallbackDone = hasExplicitDone ? parseTaskBool(rawDone) : undefined;
+  return parseTaskStringToItems(rawText, fallbackDone);
 }
 
 export function normalizeOutlineAnchors(text, knownIds) {
@@ -223,10 +399,13 @@ export function validateField(outputType, value) {
     }
     case 'bullet_list':
       return Array.isArray(value) ? value.map((x) => (typeof x === 'string' ? x : jsonToReadable(x))).slice(0, 200) : null;
-    case 'task_list':
-      return Array.isArray(value)
-        ? value.filter((x) => x && typeof x === 'object').map((x) => ({ text: String(x.text ?? ''), done: !!x.done })).slice(0, 200)
-        : null;
+    case 'task_list': {
+      if (Array.isArray(value)) {
+        return value.flatMap(normalizeTaskItems).slice(0, 200);
+      }
+      const items = normalizeTaskItems(value);
+      return items.length ? items.slice(0, 200) : null;
+    }
     case 'table':
       if (!value || !Array.isArray(value.columns) || !Array.isArray(value.rows)) return null;
       return {
@@ -269,10 +448,79 @@ export function parseFieldValue(outputType, raw) {
     const bullets = markdownListToArray(text);
     if (bullets) return bullets.slice(0, 200);
   }
+  if (outputType === 'task_list') {
+    if (!text || EMPTY_TASK_TEXT_RE.test(text)) return [];
+    const looksLikeJsonContainer = /^[{[]/.test(text) && !TASK_CHECKBOX_PREFIX_RE.test(text);
+    if (!looksLikeJsonContainer) {
+      const mdTasks = markdownTaskListToArray(text);
+      if (mdTasks) return mdTasks.slice(0, 200);
+    }
+    const parsed = parseLooseJson(text);
+    if (parsed === null) return { error: '解析失败' };
+    const unwrapped = unwrapStructured('task_list', parsed);
+    if (typeof unwrapped === 'string') {
+      const inner = unwrapped.trim();
+      if (!inner || EMPTY_TASK_TEXT_RE.test(inner)) return [];
+      const innerMd = markdownTaskListToArray(inner);
+      if (innerMd) return innerMd.slice(0, 200);
+      return { error: '解析失败' };
+    }
+    const v = validateField('task_list', unwrapped);
+    return v === null ? { error: '解析失败' } : v;
+  }
   const parsed = parseLooseJson(text);
   if (parsed === null) return { error: '解析失败' };
   const v = validateField(outputType, unwrapStructured(outputType, parsed));
   return v === null ? { error: '解析失败' } : v;
+}
+
+const TASK_LIST_KEY_ALIASES = ['action_items', 'actionItems', 'tasks', 'taskList', 'todos', 'todo_list', 'checklist'];
+
+function unwrapCombinedRoot(enabled, parsed) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return parsed;
+  if (enabled.some((f) => Object.prototype.hasOwnProperty.call(parsed, f.key))) return parsed;
+  for (const v of Object.values(parsed)) {
+    if (v && typeof v === 'object' && !Array.isArray(v) && enabled.some((f) => Object.prototype.hasOwnProperty.call(v, f.key))) {
+      return v;
+    }
+  }
+  return parsed;
+}
+
+function findFieldValueInParsed(parsed, f, enabled, enabledKeys, typeCounts, claimedAliases) {
+  if (parsed === null) return { hit: false, value: undefined };
+  if (Array.isArray(parsed)) {
+    if (enabled.length === 1 && ['bullet_list', 'task_list', 'quote_list', 'outline'].includes(f.outputType)) {
+      return { hit: true, value: parsed };
+    }
+    return { hit: false, value: undefined };
+  }
+  if (typeof parsed !== 'object') return { hit: false, value: undefined };
+  if (Object.prototype.hasOwnProperty.call(parsed, f.key)) {
+    return { hit: true, value: parsed[f.key] };
+  }
+
+  const candidates = [];
+  if (f.label && f.label !== f.key) candidates.push(f.label);
+  if ((typeCounts.get(f.outputType) || 0) === 1) {
+    candidates.push(f.outputType);
+    if (f.outputType === 'task_list') candidates.push(...TASK_LIST_KEY_ALIASES);
+  }
+  const lowerMap = new Map();
+  for (const k of Object.keys(parsed)) {
+    if (enabledKeys.has(k) || claimedAliases.has(k)) continue;
+    lowerMap.set(k.toLowerCase(), k);
+  }
+  for (const cand of candidates) {
+    const actual = Object.prototype.hasOwnProperty.call(parsed, cand) && !enabledKeys.has(cand) && !claimedAliases.has(cand)
+      ? cand
+      : lowerMap.get(String(cand).toLowerCase());
+    if (actual != null) {
+      claimedAliases.add(actual);
+      return { hit: true, value: parsed[actual] };
+    }
+  }
+  return { hit: false, value: undefined };
 }
 
 export function parseCombinedResponse(enabled, raw, opts = {}) {
@@ -284,6 +532,11 @@ export function parseCombinedResponse(enabled, raw, opts = {}) {
   if (parsed === null) {
     parsed = salvageFields(enabled.map((f) => f.key), text);
   }
+  parsed = unwrapCombinedRoot(enabled, parsed);
+  const enabledKeys = new Set(enabled.map((f) => f.key));
+  const typeCounts = new Map();
+  for (const f of enabled) typeCounts.set(f.outputType, (typeCounts.get(f.outputType) || 0) + 1);
+  const claimedAliases = new Set();
   const knownAnchorIds = collectAnchorIds(opts.headings, opts.paragraphs);
   const fields = {};
   const formats = {};
@@ -291,12 +544,11 @@ export function parseCombinedResponse(enabled, raw, opts = {}) {
   for (const f of enabled) {
     formats[f.key] = f.outputType;
     labels[f.key] = f.label;
-    const hit = parsed !== null && Object.prototype.hasOwnProperty.call(parsed, f.key);
+    const { hit, value } = findFieldValueInParsed(parsed, f, enabled, enabledKeys, typeCounts, claimedAliases);
     if (!hit) {
       fields[f.key] = isStringy(f.outputType) ? wholesale : failErr;
       continue;
     }
-    const value = parsed[f.key];
     let fieldVal = parseFieldValue(f.outputType, typeof value === 'string' ? value : JSON.stringify(value));
     if (typeof fieldVal === 'string' && (
       f.outputType === 'outline' ||
