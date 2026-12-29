@@ -27,11 +27,12 @@ document.addEventListener('DOMContentLoaded', async () => {
 // 面板的 configCache 不会自动感知，不重读就永远显示旧登录态——账户条"未登录"+ 保存时空 token → 401 被踢回登录页。
 chrome.storage.onChanged.addListener(async (changes, area) => {
   if (area !== 'local') return;
-  if (changes.serverUrl || changes.includeImages || changes.extractionMethod || changes.authToken || changes.authUsername) {
+  if (changes.serverUrl || changes.includeImages || changes.extractionMethod || changes.authToken) {
     try {
       configCache = null;               // 失效缓存，下次读取重拉（含 saveShare/uploadToServer 用的真实 token）
       configCache = await loadConfig();
       renderAccountState();
+      if (typeof syncPrivacyPolicyLink === 'function') syncPrivacyPolicyLink();
     } catch (error) {
       console.error('Refresh config on change error:', error);
     }
@@ -70,11 +71,15 @@ saveBtn.addEventListener('click', saveShare);
 
 // 设置按钮 → 打开 options 页
 document.getElementById('openOptions').addEventListener('click', () => chrome.runtime.openOptionsPage());
-// 我的剪辑按钮 → 已登录时打开 <serverUrl>/app#<token>（流程 D）
+// 我的剪辑按钮 → 直接打开 <serverUrl>/app（Cookie 独立登录，不再透传 #<token>）
 document.getElementById('openLibrary').addEventListener('click', () => {
-  const base = effectiveServerUrl(); // F50：未配置也回退生产默认值，不再有「请先设置服务器地址」死路
-  const tok = configCache && configCache.authToken ? configCache.authToken : '';
-  chrome.tabs.create({ url: base + '/app#' + tok });
+  const base = effectiveServerUrl();
+  if (!base) {
+    showCaptureStatus('请先在设置页填写分享服务地址', 'error');
+    chrome.runtime.openOptionsPage();
+    return;
+  }
+  chrome.tabs.create({ url: base + '/app' });
 });
 
 // 链接点击打开新标签；复制走 copyLink 按钮

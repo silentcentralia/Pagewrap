@@ -1,92 +1,80 @@
-import { jsonResponse } from "./util.js";
-
-/** 多用户模式判定：D1 binding 与 admin 凭据三者齐备才启用 */
-export function isMultiUserEnabled(env) {
-  return Boolean(env && env.DB && env.ADMIN_USERNAME && env.ADMIN_PASSWORD);
-}
-
-/** 开放模式（无登录）必须显式声明 ALLOW_OPEN_MODE=true|1，默认 fail-closed 防止漏配 ADMIN_PASSWORD 敞开大门 */
-export function isOpenModeAllowed(env) {
-  const flag = String((env && env.ALLOW_OPEN_MODE) || "").trim().toLowerCase();
-  return flag === "true" || flag === "1";
-}
-
 /**
- * 写接口统一鉴权门控（/api/share、/api/upload、/api/upload-asset）：
- * - 多用户模式齐备 → 强制 requireUser
- * - 显式 ALLOW_OPEN_MODE=true → 放行且 userId=null
- * - 其余（例如漏配 ADMIN_PASSWORD 或 DB）→ fail-closed 返回 503 拒绝写入
+ * 单管理员认证、会话与登录防爆破（v2 单人版）
+ *
+ * 鉴权分轨策略：
+ * - Web 管理页（/login、/app）：仅下发 HttpOnly; SameSite=Strict Cookie，不回传明文 token；
+ *   所有走 Cookie 的 API 请求强校验 Origin === accountOrigin、Sec-Fetch-Site === 'same-origin'
+ *   与自定义请求头 X-Requested-With: 1，防止同主域下 share 子域发起同站 CSRF。
+ * - 浏览器扩展：POST /api/login 传 { password, mode: 'token' } 获取独立 Bearer Token；
+ *   POST /api/upload 仅认 Bearer Token，彻底隔绝 multipart/form-data 简单请求 CSRF。
+ * - 单管理员密码直接来自 env.ADMIN_PASSWORD，恒时哈希比对；会话绑定密码指纹 pwd_epoch，
+ *   更换 ADMIN_PASSWORD 后所有历史会话自动失效。
  */
-export async function requireWriteAccess(request, env) {
-  if (isMultiUserEnabled(env)) {
-    const gate = await requireUser(request, env);
-    if (!gate.ok) return gate;
-    return { ok: true, userId: gate.user.id };
-  }
-  if (isOpenModeAllowed(env)) {
-    return { ok: true, userId: null };
-  }
-  return {
-    ok: false,
-    response: jsonResponse(
-      { error: "服务认证未配置完成，已拒绝写入（请配置 DB/ADMIN_USERNAME/ADMIN_PASSWORD，或显式设置 ALLOW_OPEN_MODE=true）" },
-      503
-    )
-  };
-}
 
-const PBKDF2_ITERATIONS = 100000;
-const MAX_PASSWORD_LENGTH = 128;
+import { accountOrigin, isDevHost, isLocalRequest, jsonResponse } from "./util.js";
 
-// Isolate 级短 TTL 会话令牌缓存：消除多图上传时每张图重复打 D1 JOIN；
-// 按 env.DB 实例隔离（WeakMap），独立测试与 GC 自动回收互不串扰。
-export const TOKEN_CACHE_TTL_MS = 30_000;
-export const TOKEN_CACHE_MAX_ENTRIES = 200;
-const tokenCacheByDb = new WeakMap();
+export const SESSION_COOKIE_NAME = "ws_session";
+export const SESSION_TTL_SECONDS = 30 * 24 * 3600;
+export const SESSION_TTL_MS = SESSION_TTL_SECONDS * 1000;
+export const MAX_PASSWORD_LENGTH = 128;
 
-function getDbTokenCache(env, create = false) {
-  const db = env && env.DB;
-  if (!db || (typeof db !== "object" && typeof db !== "function")) return null;
-  let cache = tokenCacheByDb.get(db);
-  if (!cache && create) {
-    cache = new Map();
-    tokenCacheByDb.set(db, cache);
-  }
-  return cache || null;
-}
-
-export function invalidateTokenCache(env, tokenHash) {
-  if (!tokenHash) return;
-  const cache = getDbTokenCache(env, false);
-  if (cache) cache.delete(tokenHash);
-}
-
-export function invalidateUserTokenCache(env, userId) {
-  if (userId == null) return;
-  const cache = getDbTokenCache(env, false);
-  if (!cache) return;
-  const targetId = String(userId);
-  for (const [tokenHash, entry] of cache) {
-    if (String(entry.user.id) === targetId) {
-      cache.delete(tokenHash);
-    }
-  }
-}
-
-// 登录防爆破：默认 15 分钟窗口内同一维度最多 5 次失败（env 可覆盖）
+// 登录防爆破：仅按客户端 IP 限流（避免外部攻击锁死管理员自己的网络）
 export const LOGIN_MAX_ATTEMPTS = 5;
 export const LOGIN_WINDOW_MS = 15 * 60 * 1000;
-// 注册防刷：默认 1 小时内同一 IP 最多 5 次注册尝试（env 可覆盖）
-export const REGISTER_MAX_ATTEMPTS = 5;
-export const REGISTER_WINDOW_MS = 60 * 60 * 1000;
+
+export function isAuthConfigured(env) {
+  return Boolean(
+    env &&
+    env.DB &&
+    typeof env.ADMIN_PASSWORD === "string" &&
+    env.ADMIN_PASSWORD.length > 0
+  );
+}
+
+function toHex(bytes) {
+  return Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+}
+
+export async function sha256Bytes(text) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(text)));
+  return new Uint8Array(digest);
+}
+
+export async function sha256Hex(text) {
+  return toHex(await sha256Bytes(text));
+}
+
+function timingSafeEqualBytes(a, b) {
+  if (!(a instanceof Uint8Array) || !(b instanceof Uint8Array) || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
 
 /**
- * 纯函数：判断一条失败计数记录是否命中锁定。
- * @param {object|null|undefined} row D1 行 { count, expires_at }
- * @param {number} nowMs 当前毫秒时间戳
- * @param {number} maxAttempts 阈值
- * @returns {boolean}
- * fail-open：记录缺失或 expires_at 无法解析时放行（宁可用性受损，不误锁合法用户）
+ * 密码指纹（写入 sessions.pwd_epoch）：更换 env.ADMIN_PASSWORD 后旧会话自动失效。
+ */
+export async function computePasswordEpoch(adminPassword) {
+  const hex = await sha256Hex("pagewrap-v2-epoch:" + String(adminPassword));
+  return hex.slice(0, 32);
+}
+
+/**
+ * 恒时密码校验：先对输入与配置密码做同域 SHA-256（定长 32 字节），再按位恒时比较，
+ * 避免长度泄漏、明文时序侧信道以及 PBKDF2 在免费版 Worker 触发 10ms CPU 墙。
+ */
+export async function verifyAdminPassword(input, expected) {
+  if (typeof input !== "string" || input.length === 0 || input.length > MAX_PASSWORD_LENGTH) return false;
+  if (typeof expected !== "string" || expected.length === 0) return false;
+  const [a, b] = await Promise.all([
+    sha256Bytes("pagewrap-v2-pwd:" + input),
+    sha256Bytes("pagewrap-v2-pwd:" + expected)
+  ]);
+  return timingSafeEqualBytes(a, b);
+}
+
+/**
+ * 纯函数：判断失败计数记录是否命中锁定（fail-open 避免畸形时间误锁管理员）。
  */
 export function isThrottled(row, nowMs, maxAttempts) {
   if (!row) return false;
@@ -96,26 +84,14 @@ export function isThrottled(row, nowMs, maxAttempts) {
   return nowMs < expires;
 }
 
-/** 客户端 IP：优先 CF 头（生产），本地/无头回退 "local" */
 function clientIp(request) {
   return (request.headers.get("cf-connecting-ip") || "local").trim() || "local";
 }
 
-function attemptKey(kind, id) {
-  return `${kind}:${id}`;
-}
-
 function getLoginThrottle(env) {
   return {
-    maxAttempts: Number(env.MAX_LOGIN_ATTEMPTS) || LOGIN_MAX_ATTEMPTS,
-    windowMs: Number(env.LOGIN_WINDOW_MS) || LOGIN_WINDOW_MS,
-  };
-}
-
-function getRegisterThrottle(env) {
-  return {
-    maxAttempts: Number(env.MAX_REGISTER_ATTEMPTS) || REGISTER_MAX_ATTEMPTS,
-    windowMs: Number(env.REGISTER_WINDOW_MS) || REGISTER_WINDOW_MS,
+    maxAttempts: Number(env && env.MAX_LOGIN_ATTEMPTS) || LOGIN_MAX_ATTEMPTS,
+    windowMs: Number(env && env.LOGIN_WINDOW_MS) || LOGIN_WINDOW_MS
   };
 }
 
@@ -124,10 +100,10 @@ async function checkThrottled(env, key, throttle) {
   return isThrottled(row, Date.now(), throttle.maxAttempts);
 }
 
-/** 原子记录一次失败：窗口内计数 +1，过期则重置为 1 并刷新窗口（单条 UPSERT，无竞态） */
 async function recordFailedAttempt(env, key, throttle) {
-  const expiresAt = new Date(Date.now() + throttle.windowMs).toISOString();
-  const nowIso = new Date().toISOString();
+  const now = Date.now();
+  const expiresAt = new Date(now + throttle.windowMs).toISOString();
+  const nowIso = new Date(now).toISOString();
   await env.DB.prepare(
     `INSERT INTO login_attempts (key, count, expires_at) VALUES (?, 1, ?)
      ON CONFLICT(key) DO UPDATE SET
@@ -140,200 +116,231 @@ async function clearAttempts(env, key) {
   await env.DB.prepare("DELETE FROM login_attempts WHERE key = ?").bind(key).run();
 }
 
-export function isValidUsername(username) {
-  return typeof username === "string" && /^[A-Za-z0-9_-]{3,32}$/.test(username);
+/**
+ * 顺带清理过期的 sessions 与 login_attempts，防止单人长期运行后 D1 积压脏数据。
+ */
+export async function cleanupExpiredAuthRecords(env, nowIso = new Date().toISOString()) {
+  if (!env || !env.DB) return;
+  try {
+    await env.DB.prepare("DELETE FROM sessions WHERE expires_at <= ?").bind(nowIso).run();
+    await env.DB.prepare("DELETE FROM login_attempts WHERE expires_at <= ?").bind(nowIso).run();
+  } catch {
+    // 清理失败不阻断登录/登出主流程
+  }
 }
 
-function toHex(bytes) {
-  return Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+export function parseCookie(cookieHeader, name) {
+  if (typeof cookieHeader !== "string" || !cookieHeader) return null;
+  const parts = cookieHeader.split(";");
+  for (const part of parts) {
+    const eq = part.indexOf("=");
+    if (eq === -1) continue;
+    const k = part.slice(0, eq).trim();
+    if (k === name) {
+      return part.slice(eq + 1).trim() || null;
+    }
+  }
+  return null;
 }
 
-function fromHex(hex) {
-  if (typeof hex !== "string" || hex.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(hex)) return null;
-  return new Uint8Array(hex.match(/.{2}/g).map(b => parseInt(b, 16)));
+function shouldSetSecureCookie(request, env) {
+  if (!isLocalRequest(request, env)) return true;
+  try {
+    return new URL(request.url).protocol === "https:";
+  } catch {
+    return true;
+  }
 }
 
-export async function sha256Hex(text) {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
-  return toHex(new Uint8Array(digest));
+export function buildSessionCookie(token, { secure = true, maxAge = SESSION_TTL_SECONDS } = {}) {
+  return `${SESSION_COOKIE_NAME}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAge}${secure ? "; Secure" : ""}`;
 }
 
-async function pbkdf2(password, salt) {
-  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveBits"]);
-  return crypto.subtle.deriveBits({ name: "PBKDF2", salt, iterations: PBKDF2_ITERATIONS, hash: "SHA-256" }, key, 256);
+export function buildClearSessionCookie({ secure = true } = {}) {
+  return `${SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0${secure ? "; Secure" : ""}`;
 }
 
-export async function hashPassword(password) {
-  const salt = crypto.getRandomValues(new Uint8Array(16));
-  const bits = await pbkdf2(password, salt);
-  return `${toHex(salt)}:${toHex(new Uint8Array(bits))}`;
+/**
+ * Cookie 请求严格同源校验（防同主域下 share 子域发起同站 CSRF）：
+ * 1) 必须带自定义头 X-Requested-With: 1（HTML <form> 与简单导航无法附加，跨源必走预检）；
+ * 2) 若浏览器携带 Sec-Fetch-Site，必须严格等于 same-origin（明确拒绝 same-site）；
+ * 3) 若携带 Origin，必须严格等于预期账户域 origin；对非 GET/HEAD 请求，Origin 与 Sec-Fetch-Site 至少具备其一。
+ */
+export function isSameOriginCookieRequest(request, env) {
+  if (request.headers.get("X-Requested-With") !== "1") return false;
+  const secFetchSite = (request.headers.get("Sec-Fetch-Site") || "").trim().toLowerCase();
+  if (secFetchSite && secFetchSite !== "same-origin") return false;
+
+  const expectedOrigin = accountOrigin(request, env).toLowerCase();
+  const origin = (request.headers.get("Origin") || "").trim().toLowerCase();
+  if (origin) {
+    if (origin === expectedOrigin) return true;
+    // wrangler dev 可能将 request.url 重写为 custom domain，而浏览器 Origin 仍为 http://localhost:PORT
+    if (isLocalRequest(request, env)) {
+      try {
+        const u = new URL(origin);
+        return isDevHost(u.hostname);
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  const method = (request.method || "GET").toUpperCase();
+  if (method !== "GET" && method !== "HEAD") {
+    return secFetchSite === "same-origin";
+  }
+  return true;
 }
 
-function timingSafeEqualBytes(a, b) {
-  if (!(a instanceof Uint8Array) || !(b instanceof Uint8Array) || a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
-  return diff === 0;
+function generateSessionToken() {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return toHex(bytes);
 }
 
-export async function verifyPassword(password, stored) {
-  if (typeof password !== "string" || password.length > MAX_PASSWORD_LENGTH) return false;
-  const parts = (stored || "").split(":");
-  if (parts.length !== 2 || !parts[0] || !parts[1]) return false;
-  const salt = fromHex(parts[0]);
-  const expected = fromHex(parts[1]);
-  if (!salt || !expected) return false;
-  const bits = await pbkdf2(password, salt);
-  return timingSafeEqualBytes(new Uint8Array(bits), expected);
-}
-
-/** admin 播种：多用户模式下若 D1 无 admin 则用 env 凭据创建 */
-export async function ensureAdminSeeded(env) {
-  if (!isMultiUserEnabled(env)) return;
-  const row = await env.DB.prepare("SELECT id FROM users WHERE role = 'admin' LIMIT 1").first();
-  if (row) return;
-  const hash = await hashPassword(env.ADMIN_PASSWORD);
-  const now = new Date().toISOString();
-  await env.DB.prepare(
-    "INSERT INTO users (username, password_hash, role, status, created_at, approved_at) VALUES (?, ?, 'admin', 'approved', ?, ?)"
-  ).bind(env.ADMIN_USERNAME, hash, now, now).run();
-}
-
-export async function issueSession(env, userId) {
-  const token = crypto.randomUUID();
+export async function issueSession(env) {
+  const token = generateSessionToken();
   const tokenHash = await sha256Hex(token);
-  const expires = new Date(Date.now() + 30 * 24 * 3600 * 1000).toISOString();
-  await env.DB.prepare("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)")
-    .bind(tokenHash, userId, expires).run();
+  const pwdEpoch = await computePasswordEpoch(env.ADMIN_PASSWORD);
+  const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
+  await env.DB.prepare("INSERT INTO sessions (token_hash, pwd_epoch, expires_at) VALUES (?, ?, ?)")
+    .bind(tokenHash, pwdEpoch, expiresAt).run();
   return token;
 }
 
-export async function lookupUserByToken(request, env) {
-  const m = (request.headers.get("Authorization") || "").match(/^Bearer (.+)$/);
-  if (!m) return null;
-  const tokenHash = await sha256Hex(m[1]);
-  const now = Date.now();
-  const cache = getDbTokenCache(env, true);
-  if (cache) {
-    const cached = cache.get(tokenHash);
-    if (cached) {
-      if (now < cached.cachedUntil) {
-        return { ...cached.user };
-      }
-      cache.delete(tokenHash);
-    }
-  }
-
+async function lookupValidSession(env, rawToken) {
+  if (typeof rawToken !== "string" || !rawToken) return null;
+  const [tokenHash, pwdEpoch] = await Promise.all([
+    sha256Hex(rawToken),
+    computePasswordEpoch(env.ADMIN_PASSWORD)
+  ]);
+  const nowIso = new Date().toISOString();
   const row = await env.DB.prepare(
-    `SELECT u.id, u.username, u.role, u.status, s.expires_at FROM sessions s
-     JOIN users u ON u.id = s.user_id
-     WHERE s.token_hash = ? AND s.expires_at > ?`
-  ).bind(tokenHash, new Date(now).toISOString()).first();
+    "SELECT token_hash, expires_at FROM sessions WHERE token_hash = ? AND pwd_epoch = ? AND expires_at > ?"
+  ).bind(tokenHash, pwdEpoch, nowIso).first();
   if (!row) return null;
+  return { tokenHash, expiresAt: row.expires_at };
+}
 
-  const user = {
-    id: row.id,
-    username: row.username,
-    role: row.role,
-    status: row.status
-  };
+/**
+ * 统一鉴权门控：
+ * - POST /api/upload 传 { allowCookie: false, allowBearer: true }（仅认扩展 Bearer Token）
+ * - /api/me/shares 与 DELETE /api/me/shares/:id 传 { allowCookie: true, allowBearer: true }
+ */
+export async function requireAuth(request, env, { allowCookie = true, allowBearer = true } = {}) {
+  if (!isAuthConfigured(env)) {
+    return {
+      ok: false,
+      response: jsonResponse({ error: "服务认证未配置完成（请配置 DB 与 ADMIN_PASSWORD）" }, 503)
+    };
+  }
 
-  if (cache && user.status === "approved") {
-    const expMs = row.expires_at ? Date.parse(row.expires_at) : NaN;
-    const cachedUntil = Number.isFinite(expMs)
-      ? Math.min(now + TOKEN_CACHE_TTL_MS, expMs)
-      : now + TOKEN_CACHE_TTL_MS;
-    if (cachedUntil > now) {
-      if (cache.has(tokenHash)) {
-        cache.delete(tokenHash);
-      } else if (cache.size >= TOKEN_CACHE_MAX_ENTRIES) {
-        const oldestKey = cache.keys().next().value;
-        if (oldestKey !== undefined) cache.delete(oldestKey);
+  const authHeader = request.headers.get("Authorization") || "";
+  if (authHeader) {
+    if (!allowBearer) {
+      return { ok: false, response: jsonResponse({ error: "此接口不支持该认证方式" }, 401) };
+    }
+    const m = authHeader.match(/^Bearer\s+(.+)$/);
+    if (!m) {
+      return { ok: false, response: jsonResponse({ error: "未登录或会话已过期" }, 401) };
+    }
+    const session = await lookupValidSession(env, m[1].trim());
+    if (!session) {
+      return { ok: false, response: jsonResponse({ error: "未登录或会话已过期" }, 401) };
+    }
+    return { ok: true, authType: "bearer", tokenHash: session.tokenHash };
+  }
+
+  if (allowCookie) {
+    const cookieToken = parseCookie(request.headers.get("Cookie"), SESSION_COOKIE_NAME);
+    if (cookieToken) {
+      if (!isSameOriginCookieRequest(request, env)) {
+        return { ok: false, response: jsonResponse({ error: "跨站请求被拒绝" }, 403) };
       }
-      cache.set(tokenHash, { user, cachedUntil });
+      const session = await lookupValidSession(env, cookieToken);
+      if (!session) {
+        return { ok: false, response: jsonResponse({ error: "未登录或会话已过期" }, 401) };
+      }
+      return { ok: true, authType: "cookie", tokenHash: session.tokenHash };
     }
   }
 
-  return { ...user };
-}
-
-export async function requireUser(request, env) {
-  const user = await lookupUserByToken(request, env);
-  if (!user) return { ok: false, response: jsonResponse({ error: "未登录或会话已过期" }, 401) };
-  if (user.status !== "approved") return { ok: false, response: jsonResponse({ error: "账号未启用" }, 403) };
-  if (user.role !== "user") return { ok: false, response: jsonResponse({ error: "管理员账户不能使用扩展功能" }, 403) };
-  return { ok: true, user };
-}
-
-export async function requireAdmin(request, env) {
-  const user = await lookupUserByToken(request, env);
-  if (!user) return { ok: false, response: jsonResponse({ error: "未登录或会话已过期" }, 401) };
-  if (user.role !== "admin") return { ok: false, response: jsonResponse({ error: "需要管理员权限" }, 403) };
-  return { ok: true, user };
-}
-
-export async function handleRegister(request, env) {
-  if (!isMultiUserEnabled(env)) return jsonResponse({ error: "多用户模式未启用" }, 503);
-  const regThrottle = getRegisterThrottle(env);
-  const regIpKey = attemptKey("reg", clientIp(request));
-  if (await checkThrottled(env, regIpKey, regThrottle)) {
-    return jsonResponse({ error: "注册请求过于频繁，请稍后再试" }, 429);
-  }
-  let data;
-  try { data = await request.json(); } catch { return jsonResponse({ error: "Invalid JSON" }, 400); }
-  const { username, password } = data || {};
-  if (!isValidUsername(username)) return jsonResponse({ error: "用户名需为 3-32 位字母、数字、下划线或连字符" }, 400);
-  if (typeof password !== "string" || password.length < 6) return jsonResponse({ error: "密码至少 6 位" }, 400);
-  if (password.length > MAX_PASSWORD_LENGTH) return jsonResponse({ error: `密码最多 ${MAX_PASSWORD_LENGTH} 位` }, 400);
-  await recordFailedAttempt(env, regIpKey, regThrottle);
-  const existing = await env.DB.prepare("SELECT id FROM users WHERE username = ?").bind(username).first();
-  if (existing) return jsonResponse({ error: "用户名已被注册" }, 409);
-  const hash = await hashPassword(password);
-  await env.DB.prepare("INSERT INTO users (username, password_hash, role, status, created_at) VALUES (?, ?, 'user', 'pending', ?)")
-    .bind(username, hash, new Date().toISOString()).run();
-  return jsonResponse({ success: true, message: "注册成功，等待管理员审批" });
+  return { ok: false, response: jsonResponse({ error: "未登录或会话已过期" }, 401) };
 }
 
 export async function handleLogin(request, env) {
-  if (!isMultiUserEnabled(env)) return jsonResponse({ error: "多用户模式未启用" }, 503);
-  await ensureAdminSeeded(env);
-  let data;
-  try { data = await request.json(); } catch { return jsonResponse({ error: "Invalid JSON" }, 400); }
-  const { username, password } = data || {};
+  if (!isAuthConfigured(env)) {
+    return jsonResponse({ error: "服务认证未配置完成（请配置 DB 与 ADMIN_PASSWORD）" }, 503);
+  }
 
-  // 防爆破：按 ip_user（IP+用户名组合）+ ip 维度检查，任一命中锁定直接 429（不执行 PBKDF2）。
-  // 不再使用全局 user:<username> 锁定，防止未认证攻击者从外部 IP 故意输错密码永久锁死管理员/合法用户（DoS）。
+  let data;
+  try {
+    data = await request.json();
+  } catch {
+    return jsonResponse({ error: "Invalid JSON" }, 400);
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    return jsonResponse({ error: "Invalid JSON" }, 400);
+  }
+
+  const mode = data.mode === undefined ? "cookie" : data.mode;
+  if (mode !== "cookie" && mode !== "token") {
+    return jsonResponse({ error: "Invalid login mode" }, 400);
+  }
+  if (mode === "cookie" && !isSameOriginCookieRequest(request, env)) {
+    return jsonResponse({ error: "跨站请求被拒绝" }, 403);
+  }
+
   const throttle = getLoginThrottle(env);
-  const ip = clientIp(request);
-  const ipUserKey = attemptKey("ip_user", `${ip}:${String(username || "").toLowerCase()}`);
-  const ipKey = attemptKey("ip", ip);
-  if ((await checkThrottled(env, ipUserKey, throttle)) || (await checkThrottled(env, ipKey, throttle))) {
+  const ipKey = `ip:${clientIp(request)}`;
+  if (await checkThrottled(env, ipKey, throttle)) {
     return jsonResponse({ error: "尝试次数过多，请稍后再试" }, 429);
   }
 
-  const user = await env.DB.prepare("SELECT * FROM users WHERE username = ?").bind(username || "").first();
-  if (!user || !(await verifyPassword(typeof password === "string" ? password : "", user.password_hash))) {
-    await recordFailedAttempt(env, ipUserKey, throttle);
+  const ok = await verifyAdminPassword(data.password, env.ADMIN_PASSWORD);
+  if (!ok) {
     await recordFailedAttempt(env, ipKey, throttle);
-    return jsonResponse({ error: "用户名或密码错误" }, 401);
+    return jsonResponse({ error: "密码错误" }, 401);
   }
-  if (user.status === "pending") return jsonResponse({ error: "账号待管理员审批" }, 403);
-  if (user.status === "disabled") return jsonResponse({ error: "账号已被禁用" }, 403);
 
-  // 认证成功：清空当前 IP 与 IP+用户 两个维度的失败计数
-  await clearAttempts(env, ipUserKey);
   await clearAttempts(env, ipKey);
-  const token = await issueSession(env, user.id);
-  return jsonResponse({ success: true, token, username: user.username, role: user.role });
+  await cleanupExpiredAuthRecords(env);
+  const token = await issueSession(env);
+
+  if (mode === "cookie") {
+    const cookie = buildSessionCookie(token, { secure: shouldSetSecureCookie(request, env) });
+    return jsonResponse({ success: true }, 200, { "Set-Cookie": cookie });
+  }
+  return jsonResponse({ success: true, token });
 }
 
 export async function handleLogout(request, env) {
-  if (!isMultiUserEnabled(env)) return jsonResponse({ error: "多用户模式未启用" }, 503);
-  const m = (request.headers.get("Authorization") || "").match(/^Bearer (.+)$/);
-  if (m) {
-    const tokenHash = await sha256Hex(m[1]);
-    await env.DB.prepare("DELETE FROM sessions WHERE token_hash = ?").bind(tokenHash).run();
-    invalidateTokenCache(env, tokenHash);
+  if (!isAuthConfigured(env)) {
+    return jsonResponse({ error: "服务认证未配置完成（请配置 DB 与 ADMIN_PASSWORD）" }, 503);
   }
+
+  const authHeader = request.headers.get("Authorization") || "";
+  const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/);
+  if (bearerMatch) {
+    const tokenHash = await sha256Hex(bearerMatch[1].trim());
+    await env.DB.prepare("DELETE FROM sessions WHERE token_hash = ?").bind(tokenHash).run();
+    await cleanupExpiredAuthRecords(env);
+    return jsonResponse({ success: true });
+  }
+
+  const cookieToken = parseCookie(request.headers.get("Cookie"), SESSION_COOKIE_NAME);
+  if (cookieToken) {
+    if (!isSameOriginCookieRequest(request, env)) {
+      return jsonResponse({ error: "跨站请求被拒绝" }, 403);
+    }
+    const tokenHash = await sha256Hex(cookieToken);
+    await env.DB.prepare("DELETE FROM sessions WHERE token_hash = ?").bind(tokenHash).run();
+    await cleanupExpiredAuthRecords(env);
+    const clearCookie = buildClearSessionCookie({ secure: shouldSetSecureCookie(request, env) });
+    return jsonResponse({ success: true }, 200, { "Set-Cookie": clearCookie });
+  }
+
   return jsonResponse({ success: true });
 }

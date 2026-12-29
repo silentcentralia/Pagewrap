@@ -35,12 +35,12 @@ test('F46 结构：sidepanel.html 含披露层（弹层 + 四条数据说明 + �
   }
 });
 
-test('F46 首次打开面板：未确认 → 显示披露层，政策链接指向生产地址 /privacy', async () => {
+test('F46 首次打开面板：未确认 → 显示披露层；未配置服务器时隐藏政策链接', async () => {
   const env = makeEnv({});
   const win = await bootPopup(env);
   const notice = win.document.getElementById('privacyNotice');
   assert.equal(notice.hidden, false, '未确认时显示');
-  assert.equal(win.document.getElementById('privacyPolicyLink').href, 'https://account.example.com/privacy');
+  assert.equal(win.document.getElementById('privacyPolicyLink').hidden, true, '未配置服务器时不显示占位域链接');
 });
 
 test('F46 政策链接跟随用户配置的服务器（自建实例自带政策页）', async () => {
@@ -83,18 +83,23 @@ test('F46 设置页：含「数据与隐私」卡片（四类数据 + 无遥测�
   assert.ok(html.includes('账号与登录'));
 });
 
-test('F46 设置页：政策链接可用服务器地址覆盖；「清除本机数据」只清凭据与 AI 配置', async () => {
+test('F46 设置页：政策链接可用服务器地址覆盖；「清除本机数据」先吊销服务端会话再清凭据与 AI 配置', async () => {
   const env = makeEnv({
     htmlText: readExtFile('options.html'),
-    storage: { serverUrl: 'https://w.test', authToken: 'T', authUsername: 'u', llm: { apiKey: 'sk-x' }, llmCapabilities: { 'a|b': true }, extractionMethod: 'custom' }
+    storage: { serverUrl: 'https://w.test', authToken: 'T', authUsername: 'u', llm: { apiKey: 'sk-x' }, llmCapabilities: { 'a|b': true }, extractionMethod: 'custom' },
+    fetchMocks: [{ match: (u, i) => /\/api\/logout$/.test(u) && (i?.method || '').toUpperCase() === 'POST',
+      response: { ok: true, status: 200, json: { success: true } } }]
   });
   const win = await bootOptions(env);
   assert.equal(win.document.getElementById('privacyPolicyLink').href, 'https://w.test/privacy');
 
   await win.document.getElementById('clearLocalData').click();
   await new Promise((r) => setTimeout(r, 0));
+  const logoutCall = env.fetchCalls.find((c) => /\/api\/logout$/.test(c.url));
+  assert.ok(logoutCall, '清除本地数据前应调用服务端 /api/logout');
+  assert.equal(logoutCall.init.headers.Authorization, 'Bearer T');
   assert.equal(env.storageMap.has('authToken'), false, '清登录 token');
-  assert.equal(env.storageMap.has('authUsername'), false, '清用户名');
+  assert.equal(env.storageMap.has('authUsername'), false, '清残留用户名键');
   assert.equal(env.storageMap.has('llm'), false, '清 AI 配置（含 Key）');
   assert.equal(env.storageMap.has('llmCapabilities'), false, '清端点能力记忆');
   assert.equal(env.storageMap.get('serverUrl'), 'https://w.test', '服务器地址属设置，保留');

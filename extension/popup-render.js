@@ -335,28 +335,9 @@ function renderFields(s) {
   }).join('');
 }
 
-// ---- full 自包含抓取：拼分享页外壳（镜像 worker/src/util.js，字段渲染复用本文件 renderField）----
+// ---- 分享页成品 HTML 外壳（扩展端唯一渲染源，适配内容域 script-src 'none' 严格 CSP）----
 
-// 与 worker/src/util.js SORT_SCRIPT 同步（逐字同源，跨文件守卫测试盯住）：表格排序脚本。
-// 表头带 data-i（列下标），点击按列排序；用**事件委托**而非内联 onclick="sortTable(this)"——
-// 内联事件处理器在扩展页（MV3 CSP script-src 'self'）会被拦掉，委托写法面板与分享页两端都生效。
-const SHARE_SORT_SCRIPT = `<script>
-function sortTable(th){var t=th.closest('table'),i=+th.dataset.i,b=t.querySelector('tbody'),rows=[].slice.call(b.rows);rows.sort(function(a,c){var av=a.cells[i].textContent.trim(),cv=c.cells[i].textContent.trim(),n=parseFloat(av),m=parseFloat(cv);if(!isNaN(n)&&!isNaN(m))return n-m;return av.localeCompare(cv)});rows.forEach(function(r){b.appendChild(r)})}
-document.addEventListener('click',function(ev){var th=ev.target&&ev.target.closest?ev.target.closest('th[data-i]'):null;if(th)sortTable(th)},false);
-</script>`;
-
-// 分享页锚点跳转脚本（与 worker/src/util.js ANCHOR_SCRIPT 逐字同源，跨文件守卫测试盯住）——
-// 拦截 a[href^="#"]，无条件 preventDefault（<base> 页面里死锚点默认导航会逃逸到 base 域，Playwright 实测），
-// 命中才 scrollIntoView + scrollBy(0,-60)（抵消固定信息栏）。
-// 死锚点兜底（2026-09-17，F36）：模型给大纲标题外推成页面不存在的 ws-anc/ws-par id 时不再静默无反应，
-// 按文档序从被点链接向后找第一个可解析的自锚点（该小节子小结 ws-par / 紧随真实标题 ws-anc）滚过去；
-// 仅对自建 ws- 命名空间生效，源页自带死片段链接保持原 no-op 行为。
-const SHARE_ANCHOR_SCRIPT = `<script>
-(function(){document.addEventListener('click',function(ev){var a=ev.target&&ev.target.closest?ev.target.closest('a[href^="#"]'):null;if(!a)return;ev.preventDefault();var id;try{id=decodeURIComponent((a.getAttribute('href')||'').slice(1))}catch(e){return}var el=document.getElementById(id);if(!el){if(id.indexOf('ws-anc')===0||id.indexOf('ws-par')===0){var as=Array.prototype.slice.call(document.querySelectorAll('a[href^="#"]'));for(var k=as.indexOf(a)+1;k<as.length;k++){var tid;try{tid=decodeURIComponent(as[k].getAttribute('href').slice(1))}catch(e2){continue}el=document.getElementById(tid);if(el)break}}}if(!el)return;el.scrollIntoView();window.scrollBy(0,-60);},false)})();
-</script>`;
-
-// 面板内的表格排序实现：与 SHARE_SORT_SCRIPT 里那份同体（分享页内由烘进 HTML 的脚本生效，
-// 面板里由下面 summaryFields 的事件委托调用它——扩展页 CSP 不允许内联 onclick）。
+// 面板内的表格排序实现：在侧栏面板由事件委托调用（内容域分享页已启用 script-src 'none'，不注入内联脚本）。
 function sortTable(th) {
   var t = th.closest('table'), i = +th.dataset.i, b = t.querySelector('tbody'), rows = [].slice.call(b.rows);
   rows.sort(function (a, c) {
@@ -367,21 +348,28 @@ function sortTable(th) {
   rows.forEach(function (r) { b.appendChild(r); });
 }
 
-// 与 worker/src/util.js metaBlock 同步
+function isSafeShareImageUrl(url) {
+  return typeof url === 'string' && /^(?:https?:\/\/|data:image\/(?:png|jpeg|jpg|gif|webp|avif);base64,)/i.test(url.trim());
+}
+
 function shareMetaBlock(meta) {
   if (!meta || typeof meta !== 'object') return '';
   const bits = [];
   if (meta.site) bits.push(`<span style="font-weight:600">${esc(meta.site)}</span>`);
   if (meta.author) bits.push(`<span>👤 ${esc(meta.author)}</span>`);
   if (meta.published) bits.push(`<span>🗓 ${esc(meta.published)}</span>`);
-  if (meta.capturedAt) { try { bits.push(`<span>⏱ ${new Date(meta.capturedAt).toLocaleString()}</span>`); } catch { bits.push(`<span>⏱ ${esc(meta.capturedAt)}</span>`); } }
-  const img = meta.image ? `<img src="${esc(meta.image)}" style="max-width:80px;max-height:80px;border-radius:6px;margin-right:10px" onerror="this.style.display='none'">` : '';
+  if (meta.capturedAt) {
+    const d = new Date(meta.capturedAt);
+    bits.push(`<span>⏱ ${esc(Number.isNaN(d.getTime()) ? meta.capturedAt : d.toLocaleString())}</span>`);
+  }
+  const img = isSafeShareImageUrl(meta.image)
+    ? `<img src="${esc(meta.image.trim())}" style="max-width:80px;max-height:80px;border-radius:6px;margin-right:10px">`
+    : '';
   const desc = meta.description ? `<div style="margin-top:4px;color:var(--text-2);font-size:12px">${esc(meta.description)}</div>` : '';
   if (!img && !bits.length && !desc) return '';
   return `<div style="font-family:system-ui;background:var(--surface-2);border:1px solid var(--border);border-radius:8px;padding:10px 14px;margin:12px 0;display:flex;align-items:flex-start;font-size:13px;color:var(--text-1);gap:4px">${img}<div style="display:flex;flex-direction:column;gap:2px">${bits.join('')}${desc}</div></div>`;
 }
 
-// 与 worker/src/util.js renderFieldsSection 同步（复用本文件 renderField）
 function shareFieldsSection(summaryJson) {
   if (!summaryJson || typeof summaryJson !== 'object') return '';
   const { fields, formats, labels } = summaryJson;
@@ -395,12 +383,9 @@ function shareFieldsSection(summaryJson) {
     return `<div style="margin:8px 0"><div style="font-weight:600;color:var(--brand-7);font-size:15px;margin-bottom:2px">${esc(label)}</div>${html}</div>`;
   }).join('');
   if (!body) return '';
-  return `<div id="web-share-fields" style="font-family:system-ui,-apple-system,sans-serif;background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:12px 16px;margin:12px 0">${body}</div>`;
+  return `<div id="web-share-fields" style="font-family:system-ui,-apple-system,sans-serif;background:var(--surface);color:var(--text-1);border:1px solid var(--border);border-radius:8px;padding:12px 16px;margin:12px 0">${body}</div>`;
 }
 
-// 与 worker/src/util.js renderQaSection 同步（F37 网页问答）：分享页只读问答区——
-// 逐轮「问题（奶绿底）+ 回答（Markdown 白名单渲染）」，访客不可追问（key 不出客户端，F29）。
-// 只渲染有效轮次（q/a 均非空），qaJson 形态由 worker 侧 sanitizeQa 保证、这里兜底过滤。
 function shareQaSection(qaJson) {
   if (!qaJson || typeof qaJson !== 'object' || !Array.isArray(qaJson.turns)) return '';
   const turns = qaJson.turns.filter((t) => t && t.q && t.a);
@@ -411,20 +396,39 @@ function shareQaSection(qaJson) {
       `<div style="font-size:13px;line-height:1.7;margin-top:4px;padding:0 4px">${renderMarkdown(t.a)}</div>` +
     `</div>`
   ).join('');
-  return `<div id="web-share-qa" style="font-family:system-ui,-apple-system,sans-serif;background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:12px 16px;margin:12px 0"><div style="font-weight:600;color:var(--brand-7);font-size:15px;margin-bottom:2px">网页问答</div>${body}</div>`;
+  return `<div id="web-share-qa" style="font-family:system-ui,-apple-system,sans-serif;background:var(--surface);color:var(--text-1);border:1px solid var(--border);border-radius:8px;padding:12px 16px;margin:12px 0"><div style="font-weight:600;color:var(--brand-7);font-size:15px;margin-bottom:2px">网页问答</div>${body}</div>`;
 }
 
-// 分享页外壳设计令牌（2026-09-25 现代化改版，镜像 worker/src/util.js 的 SHARE_TOKENS）：
-// 与扩展面板同名的语义令牌，只给浅色值（分享页包着用户抓取的浅色内容，外壳跟随深色会割裂）。
-// 定义在这里是为了让 renderField/renderMarkdown 等共用的内联 var(--*) 在 wrapped 分享页能解析。
+// 分享页外壳设计令牌（固定浅色，供内联 var(--*) 解析）
 const SHARE_TOKENS = ':root{--brand-1:#eaf5ee;--brand-7:#176b4b;--brand-ink-soft:#176b4b;--surface:#fff;--surface-2:#f4f6f4;--text-1:#1c211e;--text-2:#4a544d;--text-3:#747d77;--border:#e5e9e6;--border-strong:#d1d8d3}';
 
-// 与 worker/src/util.js wrapHtmlContent（完整 HTML 分支）同步：把外壳烘进最终 HTML
+/**
+ * 拼装最终分享 HTML（所有抓取模式统一使用）：
+ * - 纯 CSS 顶栏关闭开关（#ws-bar-close checkbox）+ html{scroll-padding-top:64px} 锚点偏移；
+ * - 零内联脚本与零 on* 事件属性，完全兼容内容域 script-src 'none' 严格 CSP；
+ * - 精确匹配 <head>/<body ...> 边界，不误匹配 <header>。
+ */
 function assembleFullShareHtml(contentHtml, meta, summaryJson, title, qaJson) {
-  const infoBar = `<div class="web-share-bar" id="web-share-info-bar" style="position:fixed;top:0;left:0;right:0;background:#c2d9b2;color:#294a2e;padding:10px 20px;font-size:14px;font-family:system-ui,sans-serif;z-index:2147483647;display:flex;justify-content:space-between;align-items:center;box-shadow:0 2px 10px rgba(0,0,0,.2)"><span><strong>${esc(title || 'Shared Page')}</strong></span><div><a href="/privacy" style="color:#294a2e;font-size:12px;opacity:.75;margin-right:10px;text-decoration:none">隐私政策</a><button onclick="this.parentElement.parentElement.style.display='none'" style="background:rgba(41,74,46,.16);border:none;color:#294a2e;padding:5px 15px;border-radius:6px;cursor:pointer">关闭</button></div></div>`;
-  const style = `<style>${SHARE_TOKENS}body{margin-top:52px}</style>`;
-  let html = contentHtml.replace(/<head[^>]*>/i, (m) => m + style);
-  html = html.replace(/<body[^>]*>/i, (m) => m + infoBar + shareMetaBlock(meta) + shareFieldsSection(summaryJson) + shareQaSection(qaJson));
-  html = html.replace(/<\/body>/i, SHARE_SORT_SCRIPT + SHARE_ANCHOR_SCRIPT + '</body>');
+  const infoBar =
+    `<input type="checkbox" id="ws-bar-close" hidden>` +
+    `<div class="web-share-bar" id="web-share-info-bar" style="position:fixed;top:0;left:0;right:0;background:#c2d9b2;color:#294a2e;padding:10px 20px;font-size:14px;font-family:system-ui,sans-serif;z-index:2147483647;display:flex;justify-content:space-between;align-items:center;box-shadow:0 2px 10px rgba(0,0,0,.2)">` +
+      `<span><strong>${esc(title || 'Shared Page')}</strong></span>` +
+      `<div><a href="/privacy" style="color:#294a2e;font-size:12px;opacity:.75;margin-right:10px;text-decoration:none">隐私政策</a>` +
+      `<label for="ws-bar-close" role="button" tabindex="0" style="background:rgba(41,74,46,.16);color:#294a2e;padding:5px 15px;border-radius:6px;cursor:pointer;display:inline-block">关闭</label></div>` +
+    `</div>`;
+  const style = `<style>${SHARE_TOKENS}html{scroll-padding-top:64px}body{margin-top:52px}#ws-bar-close{display:none!important}#ws-bar-close:checked~#web-share-info-bar{display:none!important}</style>`;
+  const injectedTop = infoBar + shareMetaBlock(meta) + shareFieldsSection(summaryJson) + shareQaSection(qaJson);
+  const src = String(contentHtml || '');
+  const hasHead = /<head(?:\s[^>]*)?>/i.test(src);
+  const hasBody = /<body(?:\s[^>]*)?>/i.test(src);
+  if (!hasHead && !hasBody) {
+    return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>${esc(title || 'Shared Page')}</title>${style}</head><body>${injectedTop}${src}</body></html>`;
+  }
+  let html = hasHead
+    ? src.replace(/<head(?:\s[^>]*)?>/i, (m) => m + style)
+    : style + src;
+  html = hasBody
+    ? html.replace(/<body(?:\s[^>]*)?>/i, (m) => m + injectedTop)
+    : injectedTop + html;
   return html;
 }

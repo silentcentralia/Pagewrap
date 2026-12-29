@@ -1,216 +1,302 @@
+// worker/test/auth.test.mjs — 单人认证、恒时校验、Cookie/Bearer 分轨、同站 CSRF 防护、限流与密码轮换
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  isMultiUserEnabled,
-  isOpenModeAllowed,
-  requireWriteAccess,
-  isValidUsername,
-  hashPassword,
-  verifyPassword,
+  isAuthConfigured,
   sha256Hex,
+  computePasswordEpoch,
+  verifyAdminPassword,
   isThrottled,
+  parseCookie,
+  isSameOriginCookieRequest,
+  requireAuth,
   handleLogin,
-  handleRegister
+  handleLogout,
+  SESSION_COOKIE_NAME
 } from "../src/auth.js";
 
-test("isMultiUserEnabled: 三者齐备才启用", () => {
-  assert.equal(isMultiUserEnabled({}), false);
-  assert.equal(isMultiUserEnabled({ DB: {} }), false);
-  assert.equal(isMultiUserEnabled({ DB: {}, ADMIN_USERNAME: "admin" }), false);
-  assert.equal(isMultiUserEnabled({ DB: {}, ADMIN_PASSWORD: "x" }), false);
-  assert.equal(isMultiUserEnabled({ DB: {}, ADMIN_USERNAME: "admin", ADMIN_PASSWORD: "x" }), true);
-});
+const APP = "account.example.com";
+const CONTENT = "share.example.com";
 
-test("isOpenModeAllowed / requireWriteAccess: 默认 fail-closed，仅显式 ALLOW_OPEN_MODE=true 放行", async () => {
-  assert.equal(isOpenModeAllowed({}), false);
-  assert.equal(isOpenModeAllowed({ ALLOW_OPEN_MODE: "false" }), false);
-  assert.equal(isOpenModeAllowed({ ALLOW_OPEN_MODE: "true" }), true);
-  assert.equal(isOpenModeAllowed({ ALLOW_OPEN_MODE: "1" }), true);
-
-  // 漏配 ADMIN_PASSWORD 且未显式开 ALLOW_OPEN_MODE → fail-closed 503
-  const closed = await requireWriteAccess(new Request("https://example.com/api/share"), { DB: {}, ADMIN_USERNAME: "admin" });
-  assert.equal(closed.ok, false);
-  assert.equal(closed.response.status, 503);
-
-  // 显式 ALLOW_OPEN_MODE=true → 放行且 userId=null
-  const open = await requireWriteAccess(new Request("https://example.com/api/share"), { ALLOW_OPEN_MODE: "true" });
-  assert.deepEqual(open, { ok: true, userId: null });
-});
-
-test("isValidUsername 规则", () => {
-  assert.equal(isValidUsername("abc"), true);
-  assert.equal(isValidUsername("a-b_c123"), true);
-  assert.equal(isValidUsername("ab"), false);              // 太短
-  assert.equal(isValidUsername("a".repeat(33)), false);    // 太长
-  assert.equal(isValidUsername("含中文"), false);
-  assert.equal(isValidUsername("has space"), false);
-  assert.equal(isValidUsername(""), false);
-  assert.equal(isValidUsername(null), false);
-});
-
-test("hashPassword/verifyPassword 回环与超长口令拒绝", async () => {
-  const stored = await hashPassword("secret123");
-  assert.match(stored, /^[0-9a-f]{32}:[0-9a-f]{64}$/);
-  assert.equal(await verifyPassword("secret123", stored), true);
-  assert.equal(await verifyPassword("wrong", stored), false);
-  assert.equal(await verifyPassword("secret123", "garbage"), false);
-  assert.equal(await verifyPassword("a".repeat(129), stored), false);
-  const stored2 = await hashPassword("secret123");
-  assert.notEqual(stored, stored2); // 随机 salt
-});
-
-test("verifyPassword 对畸形 stored 返回 false 而非抛异常", async () => {
-  assert.equal(await verifyPassword("x", "z:yy"), false);       // 奇数长度 salt
-  assert.equal(await verifyPassword("x", "zz:yy"), false);      // 非 hex
-  assert.equal(await verifyPassword("x", ":"), false);
-  assert.equal(await verifyPassword("x", ""), false);
-  assert.equal(await verifyPassword("x", null), false);
-});
-
-test("sha256Hex", async () => {
-  assert.equal(await sha256Hex("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-});
-
-test("isThrottled: 无记录不拦截", () => {
-  const now = Date.parse("2026-08-13T00:00:00Z");
-  assert.equal(isThrottled(null, now, 5), false);
-  assert.equal(isThrottled(undefined, now, 5), false);
-});
-
-test("isThrottled: 计数未达阈值不拦截", () => {
-  const now = Date.parse("2026-08-13T00:00:00Z");
-  const future = new Date(now + 60_000).toISOString();
-  assert.equal(isThrottled({ count: 4, expires_at: future }, now, 5), false);
-});
-
-test("isThrottled: 计数达阈值且窗口未过期则拦截", () => {
-  const now = Date.parse("2026-08-13T00:00:00Z");
-  const future = new Date(now + 60_000).toISOString();
-  assert.equal(isThrottled({ count: 5, expires_at: future }, now, 5), true);
-  assert.equal(isThrottled({ count: 9, expires_at: future }, now, 5), true);
-});
-
-test("isThrottled: 窗口过期后放行（count 归零语义）", () => {
-  const now = Date.parse("2026-08-13T00:00:00Z");
-  const past = new Date(now - 1000).toISOString();
-  assert.equal(isThrottled({ count: 99, expires_at: past }, now, 5), false);
-});
-
-test("isThrottled: expires_at 畸形时 fail-open 放行", () => {
-  const now = Date.parse("2026-08-13T00:00:00Z");
-  assert.equal(isThrottled({ count: 99, expires_at: "not-a-date" }, now, 5), false);
-  assert.equal(isThrottled({ count: 99, expires_at: "" }, now, 5), false);
-});
-
-/** 内存模拟 D1（覆盖 users / sessions / login_attempts）用于测试登录防定向锁死与注册限流 */
-function makeAuthEnv(initialUsers = []) {
-  const users = [...initialUsers];
+/** 带真实过期校验与表存储的内存 D1 模拟 */
+function makeAuthEnv(overrides = {}) {
   const sessions = new Map();
   const attempts = new Map();
-  let nextId = users.length + 1;
-  return {
-    users,
-    attempts,
-    env: {
-      ADMIN_USERNAME: "admin",
-      ADMIN_PASSWORD: "admin-password-123",
-      DB: {
-        prepare(sql) {
-          return {
-            bind(...args) {
-              return {
-                async first() {
-                  if (sql.includes("FROM login_attempts WHERE key = ?")) {
-                    return attempts.get(args[0]) || null;
-                  }
-                  if (sql.includes("FROM users WHERE role = 'admin'")) {
-                    return users.find(u => u.role === "admin") || null;
-                  }
-                  if (sql.includes("FROM users WHERE username = ?")) {
-                    const name = String(args[0]).toLowerCase();
-                    return users.find(u => u.username.toLowerCase() === name) || null;
-                  }
-                  return null;
-                },
-                async run() {
-                  if (sql.startsWith("INSERT INTO login_attempts")) {
-                    const [key, expiresAt, nowIso] = args;
-                    const cur = attempts.get(key);
-                    if (!cur || cur.expires_at <= nowIso) {
-                      attempts.set(key, { key, count: 1, expires_at: expiresAt });
-                    } else {
-                      attempts.set(key, { key, count: cur.count + 1, expires_at: cur.expires_at });
-                    }
-                  } else if (sql.startsWith("DELETE FROM login_attempts")) {
-                    attempts.delete(args[0]);
-                  } else if (sql.startsWith("INSERT INTO users")) {
-                    if (sql.includes("'admin'")) {
-                      users.push({ id: nextId++, username: args[0], password_hash: args[1], role: "admin", status: "approved" });
-                    } else {
-                      users.push({ id: nextId++, username: args[0], password_hash: args[1], role: "user", status: "pending" });
-                    }
-                  } else if (sql.startsWith("INSERT INTO sessions")) {
-                    sessions.set(args[0], { user_id: args[1], expires_at: args[2] });
-                  }
-                  return { success: true };
+  const env = {
+    ACCOUNT_HOST: APP,
+    CONTENT_HOST: CONTENT,
+    ADMIN_PASSWORD: "super-secret-password-2026",
+    DB: {
+      prepare(sql) {
+        return {
+          bind(...args) {
+            return {
+              async first() {
+                if (sql.includes("FROM login_attempts WHERE key = ?")) {
+                  return attempts.get(args[0]) || null;
                 }
-              };
-            },
-            async first() {
-              if (sql.includes("FROM users WHERE role = 'admin'")) {
-                return users.find(u => u.role === "admin") || null;
+                if (sql.includes("FROM sessions WHERE token_hash = ? AND pwd_epoch = ? AND expires_at > ?")) {
+                  const [tokenHash, pwdEpoch, nowIso] = args;
+                  const row = sessions.get(tokenHash);
+                  if (!row) return null;
+                  if (row.pwd_epoch !== pwdEpoch) return null;
+                  if (row.expires_at <= nowIso) return null;
+                  return row;
+                }
+                return null;
+              },
+              async run() {
+                if (sql.startsWith("INSERT INTO login_attempts")) {
+                  const [key, expiresAt, nowIso] = args;
+                  const cur = attempts.get(key);
+                  if (!cur || cur.expires_at <= nowIso) {
+                    attempts.set(key, { key, count: 1, expires_at: expiresAt });
+                  } else {
+                    attempts.set(key, { key, count: cur.count + 1, expires_at: cur.expires_at });
+                  }
+                } else if (sql.startsWith("DELETE FROM login_attempts WHERE key = ?")) {
+                  attempts.delete(args[0]);
+                } else if (sql.startsWith("DELETE FROM login_attempts WHERE expires_at <= ?")) {
+                  for (const [k, v] of attempts) {
+                    if (v.expires_at <= args[0]) attempts.delete(k);
+                  }
+                } else if (sql.startsWith("INSERT INTO sessions")) {
+                  const [tokenHash, pwdEpoch, expiresAt] = args;
+                  sessions.set(tokenHash, { token_hash: tokenHash, pwd_epoch: pwdEpoch, expires_at: expiresAt });
+                } else if (sql.startsWith("DELETE FROM sessions WHERE token_hash = ?")) {
+                  sessions.delete(args[0]);
+                } else if (sql.startsWith("DELETE FROM sessions WHERE expires_at <= ?")) {
+                  for (const [k, v] of sessions) {
+                    if (v.expires_at <= args[0]) sessions.delete(k);
+                  }
+                }
+                return { success: true };
               }
-              return null;
-            }
-          };
-        }
+            };
+          }
+        };
       }
-    }
+    },
+    ...overrides
   };
+  return { env, sessions, attempts };
 }
 
-function jsonReq(path, body, ip) {
-  return new Request(`https://account.example.com${path}`, {
+function loginReq(body, { ip = "1.2.3.4", origin = `https://${APP}`, secFetchSite = "same-origin", xrw = "1", url = `https://${APP}/api/login` } = {}) {
+  const headers = {
+    "Content-Type": "application/json",
+    "cf-connecting-ip": ip
+  };
+  if (origin !== null) headers["Origin"] = origin;
+  if (secFetchSite !== null) headers["Sec-Fetch-Site"] = secFetchSite;
+  if (xrw !== null) headers["X-Requested-With"] = xrw;
+  return new Request(url, {
     method: "POST",
-    headers: { "Content-Type": "application/json", ...(ip ? { "cf-connecting-ip": ip } : {}) },
-    body: JSON.stringify(body)
+    headers,
+    body: typeof body === "string" ? body : JSON.stringify(body)
   });
 }
 
-test("handleLogin: 攻击者从外部 IP 输错 5 次不会锁死其他 IP 的管理员/合法用户（防账户锁定 DoS）", async () => {
-  const { env } = makeAuthEnv();
-  // 攻击者 IP 1.1.1.1 针对 admin 连续输错 5 次
-  for (let i = 0; i < 5; i++) {
-    const r = await handleLogin(jsonReq("/api/login", { username: "admin", password: "wrong" }, "1.1.1.1"), env);
-    assert.equal(r.status, 401);
-  }
-  // 攻击者 IP 1.1.1.1 被锁定（无论试 admin 还是换其他用户名）
-  const lockedAttacker = await handleLogin(jsonReq("/api/login", { username: "admin", password: "admin-password-123" }, "1.1.1.1"), env);
-  assert.equal(lockedAttacker.status, 429, "攻击者 IP 第 6 次尝试被 429 拦截");
-  const lockedSpray = await handleLogin(jsonReq("/api/login", { username: "alice", password: "wrong" }, "1.1.1.1"), env);
-  assert.equal(lockedSpray.status, 429, "攻击者同 IP 换用户名撞库同样 429");
-
-  // 真实管理员从 2.2.2.2 登录 → 不受攻击者影响，正常 200 登录成功
-  const realAdmin = await handleLogin(jsonReq("/api/login", { username: "admin", password: "admin-password-123" }, "2.2.2.2"), env);
-  assert.equal(realAdmin.status, 200, "其他 IP 的管理员不应被外部失败尝试锁死");
-  const body = await realAdmin.json();
-  assert.equal(body.success, true);
-  assert.equal(body.role, "admin");
+test("isAuthConfigured: DB 与非空 ADMIN_PASSWORD 齐备才启用（无需 ADMIN_USERNAME）", () => {
+  assert.equal(isAuthConfigured({}), false);
+  assert.equal(isAuthConfigured({ DB: {} }), false);
+  assert.equal(isAuthConfigured({ DB: {}, ADMIN_PASSWORD: "" }), false);
+  assert.equal(isAuthConfigured({ DB: {}, ADMIN_PASSWORD: "ok" }), true);
 });
 
-test("handleRegister: 同 IP 超过限流阈值返回 429，且拒绝超长密码", async () => {
+test("verifyAdminPassword: 恒时匹配、拒绝空串/非字符串/超长口令", async () => {
+  assert.equal(await verifyAdminPassword("abc123", "abc123"), true);
+  assert.equal(await verifyAdminPassword("abc124", "abc123"), false);
+  assert.equal(await verifyAdminPassword("", "abc123"), false);
+  assert.equal(await verifyAdminPassword(null, "abc123"), false);
+  assert.equal(await verifyAdminPassword(123456, "123456"), false);
+  assert.equal(await verifyAdminPassword("a".repeat(129), "a".repeat(129)), false);
+});
+
+test("sha256Hex / parseCookie / isThrottled 基础工具", async () => {
+  assert.equal(await sha256Hex("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+  assert.equal(parseCookie("a=1; ws_session=tok123; b=2", SESSION_COOKIE_NAME), "tok123");
+  assert.equal(parseCookie("other=1", SESSION_COOKIE_NAME), null);
+
+  const now = Date.parse("2026-12-29T00:00:00Z");
+  assert.equal(isThrottled(null, now, 5), false);
+  assert.equal(isThrottled({ count: 4, expires_at: new Date(now + 60000).toISOString() }, now, 5), false);
+  assert.equal(isThrottled({ count: 5, expires_at: new Date(now + 60000).toISOString() }, now, 5), true);
+  assert.equal(isThrottled({ count: 9, expires_at: new Date(now - 1000).toISOString() }, now, 5), false);
+  assert.equal(isThrottled({ count: 9, expires_at: "bad-date" }, now, 5), false);
+});
+
+test("fail-closed: 未配置 ADMIN_PASSWORD 或 DB 时登录与鉴权一律 503", async () => {
+  const res = await handleLogin(loginReq({ password: "x", mode: "token" }), { DB: {} });
+  assert.equal(res.status, 503);
+  const gate = await requireAuth(new Request(`https://${APP}/api/me/shares`), { ADMIN_PASSWORD: "x" });
+  assert.equal(gate.ok, false);
+  assert.equal(gate.response.status, 503);
+});
+
+test("分轨登录：mode=cookie 下发 HttpOnly; Secure; SameSite=Strict Cookie 且不回传明文 token", async () => {
+  const { env, sessions } = makeAuthEnv();
+  const res = await handleLogin(loginReq({ password: env.ADMIN_PASSWORD, mode: "cookie" }), env);
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.success, true);
+  assert.equal("token" in body, false, "Cookie 模式不得在 JSON 中暴露明文 token");
+  const setCookie = res.headers.get("set-cookie") || "";
+  assert.match(setCookie, /ws_session=[0-9a-f]{64}/);
+  assert.match(setCookie, /HttpOnly/);
+  assert.match(setCookie, /SameSite=Strict/);
+  assert.match(setCookie, /Secure/);
+  assert.equal(sessions.size, 1);
+});
+
+test("分轨登录：mode=token 仅回传 Bearer token 且不下发 Set-Cookie", async () => {
+  const { env, sessions } = makeAuthEnv();
+  const res = await handleLogin(loginReq({ password: env.ADMIN_PASSWORD, mode: "token" }, { origin: null, secFetchSite: null, xrw: null }), env);
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.success, true);
+  assert.match(body.token, /^[0-9a-f]{64}$/);
+  assert.equal(res.headers.get("set-cookie"), null);
+  assert.equal(sessions.size, 1);
+});
+
+test("同站子域 CSRF 防护：share.example.com 带 Cookie 访问账户域 API 被 403 拒绝", async () => {
   const { env } = makeAuthEnv();
-  const tooLong = await handleRegister(jsonReq("/api/register", { username: "longpwuser", password: "a".repeat(129) }, "9.9.9.9"), env);
-  assert.equal(tooLong.status, 400, "超长密码返回 400");
+  const loginRes = await handleLogin(loginReq({ password: env.ADMIN_PASSWORD, mode: "cookie" }), env);
+  const cookieVal = (loginRes.headers.get("set-cookie") || "").split(";")[0];
 
+  // 来自内容域 share.example.com（同站不同源，Sec-Fetch-Site: same-site）
+  const fromShare = new Request(`https://${APP}/api/me/shares`, {
+    method: "GET",
+    headers: {
+      Cookie: cookieVal,
+      Origin: `https://${CONTENT}`,
+      "Sec-Fetch-Site": "same-site",
+      "X-Requested-With": "1"
+    }
+  });
+  const gateShare = await requireAuth(fromShare, env, { allowCookie: true, allowBearer: true });
+  assert.equal(gateShare.ok, false);
+  assert.equal(gateShare.response.status, 403);
+
+  // 缺 X-Requested-With 自定义头（如 HTML <form> 提交）
+  const formReq = new Request(`https://${APP}/api/logout`, {
+    method: "POST",
+    headers: {
+      Cookie: cookieVal,
+      Origin: `https://${APP}`,
+      "Sec-Fetch-Site": "same-origin"
+    }
+  });
+  assert.equal(isSameOriginCookieRequest(formReq, env), false);
+  const logoutRes = await handleLogout(formReq, env);
+  assert.equal(logoutRes.status, 403);
+
+  // 同源合法 Cookie 请求 → 放行
+  const validReq = new Request(`https://${APP}/api/me/shares`, {
+    method: "GET",
+    headers: {
+      Cookie: cookieVal,
+      Origin: `https://${APP}`,
+      "Sec-Fetch-Site": "same-origin",
+      "X-Requested-With": "1"
+    }
+  });
+  const gateOk = await requireAuth(validReq, env, { allowCookie: true, allowBearer: true });
+  assert.equal(gateOk.ok, true);
+  assert.equal(gateOk.authType, "cookie");
+
+  // 仅允许 Bearer 的接口（如 /api/upload）拒绝 Cookie
+  const uploadGate = await requireAuth(validReq, env, { allowCookie: false, allowBearer: true });
+  assert.equal(uploadGate.ok, false);
+  assert.equal(uploadGate.response.status, 401);
+});
+
+test("密码轮换使所有历史会话立即失效（pwd_epoch 绑定）", async () => {
+  const { env } = makeAuthEnv();
+  const res = await handleLogin(loginReq({ password: env.ADMIN_PASSWORD, mode: "token" }), env);
+  const { token } = await res.json();
+
+  const before = await requireAuth(new Request(`https://${APP}/api/me/shares`, {
+    headers: { Authorization: `Bearer ${token}` }
+  }), env);
+  assert.equal(before.ok, true);
+
+  // 管理员更换环境变量密码
+  env.ADMIN_PASSWORD = "brand-new-password-2027";
+  const after = await requireAuth(new Request(`https://${APP}/api/me/shares`, {
+    headers: { Authorization: `Bearer ${token}` }
+  }), env);
+  assert.equal(after.ok, false);
+  assert.equal(after.response.status, 401);
+});
+
+test("单会话独立登出 + 顺带清理过期 sessions/login_attempts", async () => {
+  const { env, sessions, attempts } = makeAuthEnv();
+  // 预埋过期脏数据
+  const past = new Date(Date.now() - 60_000).toISOString();
+  sessions.set("expired_hash", { token_hash: "expired_hash", pwd_epoch: await computePasswordEpoch(env.ADMIN_PASSWORD), expires_at: past });
+  attempts.set("ip:old", { key: "ip:old", count: 5, expires_at: past });
+
+  // Web 与扩展各自登录拿到独立会话
+  const webLogin = await handleLogin(loginReq({ password: env.ADMIN_PASSWORD, mode: "cookie" }), env);
+  const webCookie = (webLogin.headers.get("set-cookie") || "").split(";")[0];
+  const extLogin = await handleLogin(loginReq({ password: env.ADMIN_PASSWORD, mode: "token" }), env);
+  const extToken = (await extLogin.json()).token;
+
+  assert.equal(sessions.has("expired_hash"), false, "登录时顺带清理过期 sessions");
+  assert.equal(attempts.has("ip:old"), false, "登录时顺带清理过期 login_attempts");
+
+  // Web 登出：仅吊销 Web Cookie 会话，扩展 Bearer Token 仍有效
+  const webLogout = await handleLogout(new Request(`https://${APP}/api/logout`, {
+    method: "POST",
+    headers: { Cookie: webCookie, Origin: `https://${APP}`, "Sec-Fetch-Site": "same-origin", "X-Requested-With": "1" }
+  }), env);
+  assert.equal(webLogout.status, 200);
+  assert.match(webLogout.headers.get("set-cookie") || "", /Max-Age=0/);
+
+  const webCheck = await requireAuth(new Request(`https://${APP}/api/me/shares`, {
+    headers: { Cookie: webCookie, Origin: `https://${APP}`, "Sec-Fetch-Site": "same-origin", "X-Requested-With": "1" }
+  }), env);
+  assert.equal(webCheck.ok, false);
+
+  const extCheck = await requireAuth(new Request(`https://${APP}/api/me/shares`, {
+    headers: { Authorization: `Bearer ${extToken}` }
+  }), env);
+  assert.equal(extCheck.ok, true, "Web 登出不影响扩展独立会话");
+
+  // 扩展登出：吊销扩展会话，立即失效（无 30s 缓存延迟）
+  const extLogout = await handleLogout(new Request(`https://${APP}/api/logout`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${extToken}` }
+  }), env);
+  assert.equal(extLogout.status, 200);
+
+  const extCheckAfter = await requireAuth(new Request(`https://${APP}/api/me/shares`, {
+    headers: { Authorization: `Bearer ${extToken}` }
+  }), env);
+  assert.equal(extCheckAfter.ok, false);
+});
+
+test("按 IP 登录防爆破：单 IP 失败 5 次锁 429，不锁其他 IP，成功登录后清计数", async () => {
+  const { env } = makeAuthEnv();
   for (let i = 0; i < 5; i++) {
-    const r = await handleRegister(jsonReq("/api/register", { username: `user_${i}`, password: "password123" }, "3.3.3.3"), env);
-    assert.equal(r.status, 200, `第 ${i + 1} 次注册允许`);
+    const r = await handleLogin(loginReq({ password: "wrong", mode: "token" }, { ip: "10.0.0.1" }), env);
+    assert.equal(r.status, 401);
   }
-  const blocked = await handleRegister(jsonReq("/api/register", { username: "user_6", password: "password123" }, "3.3.3.3"), env);
-  assert.equal(blocked.status, 429, "同 IP 第 6 次注册应被 429 拦截");
+  // 第 6 次即使密码正确也 429
+  const locked = await handleLogin(loginReq({ password: env.ADMIN_PASSWORD, mode: "token" }, { ip: "10.0.0.1" }), env);
+  assert.equal(locked.status, 429);
 
-  // 另一 IP 不受影响
-  const otherIp = await handleRegister(jsonReq("/api/register", { username: "user_other", password: "password123" }, "4.4.4.4"), env);
-  assert.equal(otherIp.status, 200);
+  // 管理员在另一 IP 仍可正常登录（绝不被外部锁死）
+  const adminOk = await handleLogin(loginReq({ password: env.ADMIN_PASSWORD, mode: "token" }, { ip: "20.0.0.2" }), env);
+  assert.equal(adminOk.status, 200);
+});
+
+test("登录异常输入返回 400/401 而不抛 500", async () => {
+  const { env } = makeAuthEnv();
+  assert.equal((await handleLogin(loginReq("not-json"), env)).status, 400);
+  assert.equal((await handleLogin(loginReq("[]"), env)).status, 400);
+  assert.equal((await handleLogin(loginReq({ password: "x", mode: "bad" }), env)).status, 400);
+  assert.equal((await handleLogin(loginReq({ password: { obj: 1 }, mode: "token" }), env)).status, 401);
 });

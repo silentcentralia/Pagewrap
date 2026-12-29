@@ -3,10 +3,6 @@
  * 处理后台任务和消息转发
  */
 
-// 生产分享服务地址（F50）：安装默认值 + 运行时回退（用户清空设置也仍开箱可用）。
-// 与 popup-core.js / options.js 的 DEFAULT_SERVER_URL 同源字面量（跨文件守卫测试盯着；F51 前在 popup.js）。
-const DEFAULT_SERVER_URL = 'https://account.example.com';
-
 // Chrome 侧栏：点击工具栏图标直接打开侧栏（替代 popup）。
 // U-09：setPanelBehavior 是持久化状态，仅在 onInstalled / onStartup 设置，避免每次 SW 冷启动都发 IPC。
 function ensureSidePanelBehavior() {
@@ -38,10 +34,8 @@ chrome.runtime.onInstalled.addListener((details) => {
   if (details.reason === 'install') {
     console.log('Web Share Helper installed');
 
-    // 设置默认配置（includeImages 默认 false：main/selection 走 5MB JSON 路径，不默认内嵌图片；
-    // full 模式由 capture 调用方恒强制 includeImages:true，见 popup 的 mode 分支）
+    // 设置默认配置（服务器地址初始为空，由自托管用户在设置页自行填写）
     chrome.storage.local.set({
-      serverUrl: DEFAULT_SERVER_URL, // F50：开箱可用（自建服务器仍可在设置页覆盖）
       includeImages: false
     });
   }
@@ -214,56 +208,38 @@ function arrayBufferToBase64(buf) {
 }
 
 /**
- * 上传内容到服务器
+ * 上传成品单 HTML 到单人 Worker 唯一写接口 POST /api/upload（Bearer Token 鉴权）
  */
 async function uploadToServer(data, serverUrl, token) {
   try {
-    const url = new URL(serverUrl);
+    const rawUrl = String(serverUrl || '').trim();
+    if (!rawUrl) {
+      throw new Error('请先在设置页填写分享服务地址');
+    }
+    const url = new URL(rawUrl);
     const host = url.hostname.toLowerCase().replace(/\.+$/, '');
     const isLocalDev = host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
     if (url.protocol !== 'https:' && !(url.protocol === 'http:' && isLocalDev)) {
       throw new Error('服务器地址必须使用 HTTPS（仅本机开发允许 HTTP）');
     }
 
-    // full 自包含抓取：multipart 上传最终 HTML（信息栏 + meta + 字段区 + 排序脚本已烘进页面）→ /api/upload
-    if (data && data.wrapped) {
-      const form = new FormData();
-      form.append('file', new Blob([data.html], { type: 'text/html' }), 'page.html');
-      form.append('wrapped', '1');
-      form.append('title', data.title || '');
-      form.append('url', data.url || '');
-      if (data.meta) form.append('meta', JSON.stringify(data.meta));
-      if (data.summaryJson) form.append('summaryJson', JSON.stringify(data.summaryJson));
-      if (data.qaJson) form.append('qaJson', JSON.stringify(data.qaJson)); // 网页问答（F37）：勾选轮次随分享上传（分享页只读问答区已烘进 page.html）
-      const headers = token ? { Authorization: `Bearer ${token}` } : {};
-      const response = await fetch(`${url.origin}/api/upload`, {
-        method: 'POST',
-        headers: headers,
-        body: form
-      });
-      if (!response.ok) {
-        const errorData = await response.json().catch(() => ({ error: 'Server error' }));
-        throw new Error((errorData.error || 'Server error') + ' (HTTP ' + response.status + ')');
-      }
-      return await response.json();
-    }
+    const form = new FormData();
+    form.append('file', new Blob([String((data && data.html) || '')], { type: 'text/html' }), 'page.html');
+    form.append('title', (data && data.title) || '');
+    form.append('url', (data && data.url) || '');
+    if (data && data.meta) form.append('meta', JSON.stringify(data.meta));
+    if (data && data.summaryJson) form.append('summaryJson', JSON.stringify(data.summaryJson));
 
-    const endpoint = `${url.origin}/api/share`;
-
-    const headers = { 'Content-Type': 'application/json' };
-    if (token) headers['Authorization'] = `Bearer ${token}`;
-
-    const response = await fetch(endpoint, {
+    const headers = token ? { Authorization: `Bearer ${token}` } : {};
+    const response = await fetch(`${url.origin}/api/upload`, {
       method: 'POST',
-      headers: headers,
-      body: JSON.stringify(data)
+      headers,
+      body: form
     });
-
     if (!response.ok) {
       const errorData = await response.json().catch(() => ({ error: 'Server error' }));
       throw new Error((errorData.error || 'Server error') + ' (HTTP ' + response.status + ')');
     }
-
     return await response.json();
   } catch (error) {
     console.error('Upload error:', error);
@@ -313,56 +289,11 @@ function showNotification(title, message) {
  * 按需从存储读取配置（U-09：移除内存缓存与 storage.onChanged 监听，避免无关存储写入唤醒 MV3 SW）
  */
 async function getConfig() {
-  // includeImages 也必须读：右键菜单分支要用它决定 main/selection 是否内嵌图片（曾漏读 → 恒 undefined →
-  // 右键分享永远不内嵌图片，无视面板上的开关）
   const cfg = await chrome.storage.local.get(['serverUrl', 'authToken', 'includeImages']);
-  // 空/缺键回退到生产默认值（旧版本安装的存储里是空串；右键分享不能因此静默失败）
-  return { ...cfg, serverUrl: (cfg.serverUrl || '').trim() || DEFAULT_SERVER_URL };
+  return { ...cfg, serverUrl: (cfg.serverUrl || '').trim().replace(/\/+$/, '') };
 }
 
-// 创建右键菜单（已移至上方 onInstalled 监听器内，先 removeAll 再 create）
-// 处理右键菜单点击
-chrome.contextMenus.onClicked.addListener(async (info, tab) => {
-  const config = await getConfig();
-
-  // F50：serverUrl 现在恒有值（getConfig 已回退默认），保留分支仅作最后兜底
-  if (!config.serverUrl) {
-    showNotification('网页分享助手', '请先在扩展设置中配置服务器地址');
-    return;
-  }
-
-  // 菜单只有两个：sharePage / shareSelection（无 full 入口——完整页自包含抓取需要拼分享页外壳
-  // 与 multipart 上传，只在 popup/侧栏里做）。故这里不再写 mode === 'full' 分支。
-  const mode = info.menuItemId === 'sharePage' ? 'main' : 'selection';
-
-  chrome.tabs.sendMessage(tab.id, {
-    action: 'capture',
-    mode: mode,
-    // main/selection 跟随存储的「包含图片」偏好（默认 false，避免图片直入 5MB JSON 路径）
-    includeImages: !!config.includeImages
-  }, async (response) => {
-    if (response?.success) {
-      try {
-        const result = await uploadToServer(response.data, config.serverUrl, config.authToken || null);
-        const shareUrl = result.shareUrl;
-        if (shareUrl) {
-          const copied = await copyToClipboard(shareUrl);
-          if (copied) {
-            showNotification('分享成功', '链接已复制到剪贴板');
-          } else {
-            // Firefox Service Worker 无法直接复制剪贴板，显示链接让用户手动复制
-            showNotification('分享成功', `链接: ${shareUrl}`);
-          }
-        } else {
-          showNotification('分享失败', result.error || '未知错误');
-        }
-      } catch (error) {
-        if (/401|未登录|会话已过期/.test(error.message)) {
-          showNotification('登录已过期', '请在扩展弹窗中重新登录');
-        } else {
-          showNotification('分享失败', error.message);
-        }
-      }
-    }
-  });
+// 右键菜单：本测试分支暂不重构右键一键分享（待扩展 v2 引入 esbuild/SingleFile 时统一改造）
+chrome.contextMenus.onClicked.addListener(() => {
+  showNotification('网页分享助手', '请点击工具栏扩展图标打开侧栏进行抓取与分享');
 });

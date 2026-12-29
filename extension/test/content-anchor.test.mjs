@@ -78,9 +78,12 @@ test("A5: 无 body / 无标题 → 空清单（selection 型无标题优雅降�
   assert.deepEqual(plain(win.injectHeadingAnchors(bare)), []);
 });
 
-test("A6: 上传 payload 剥离 headings（saveShare 源码守卫）——清单仅供建提示词用，不随分享上传", () => {
-  const popupSrc = fs.readFileSync(path.join(EXT, "popup-share.js"), "utf8");
-  assert.match(popupSrc, /delete data\.headings/, "saveShare 必须在上传前 delete data.headings");
+test("A6: 上传 payload 不携带 headings / paragraphs（saveShare 白名单组装）", () => {
+  const popupSrc = fs.readFileSync(path.join(EXT, "popup-share.js"), "utf8")
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\/\/.*$/gm, "");
+  assert.ok(!/\{\s*\.\.\.currentCapture/.test(popupSrc), "saveShare 应按白名单构造上传对象而非整包展开 currentCapture");
+  assert.ok(!/\bheadings\b/.test(popupSrc) && !/\bparagraphs\b/.test(popupSrc), "saveShare 代码中不应将 headings/paragraphs 放入上传 payload");
 });
 
 // ---- F36 迭代（2026-09-15）：面板跳转改走 live 标签页——content-anchor.js findHeadingByText ----

@@ -14,37 +14,41 @@ function loginMock(payload, status = 200) {
     response: { ok: status < 400, status, json: payload } };
 }
 
-test('options 登录成功（user）→ 存 token 且显示已登录', async () => {
+test('options 单密码登录成功 → mode:token，存 authToken 并显示已登录', async () => {
   const env = makeEnv({ htmlText: readExtFile('options.html'), storage: { serverUrl: 'https://w.test' },
-    fetchMocks: [loginMock({ token: 'T', username: 'u', role: 'user' }, 200)] });
+    fetchMocks: [loginMock({ success: true, token: 'T' }, 200)] });
   const win = await bootOptions(env);
-  win.document.getElementById('loginUsername').value = 'u';
   win.document.getElementById('loginPassword').value = 'pw';
   await win.document.getElementById('loginBtn').click();
   await new Promise((r) => setTimeout(r, 0));
   assert.equal(env.storageMap.get('authToken'), 'T');
   assert.equal(win.document.getElementById('loggedInView').classList.contains('hide'), false);
+  const call = env.fetchCalls.find((c) => /\/api\/login$/.test(c.url));
+  assert.deepEqual(JSON.parse(call.init.body), { password: 'pw', mode: 'token' });
 });
 
-test('options 登录 admin → 不存 token 且提示管理员', async () => {
-  const env = makeEnv({ htmlText: readExtFile('options.html'), storage: { serverUrl: 'https://w.test' },
-    fetchMocks: [loginMock({ token: 'T', username: 'admin', role: 'admin' }, 200)] });
+test('options 退出登录 → 先调 POST /api/logout 再清除本地 authToken（修复 Bug #11）', async () => {
+  const env = makeEnv({
+    htmlText: readExtFile('options.html'),
+    storage: { serverUrl: 'https://w.test', authToken: 'TOK-1' },
+    fetchMocks: [{ match: (u, i) => /\/api\/logout$/.test(u) && (i?.method || '').toUpperCase() === 'POST',
+      response: { ok: true, status: 200, json: { success: true } } }]
+  });
   const win = await bootOptions(env);
-  win.document.getElementById('loginUsername').value = 'admin';
-  win.document.getElementById('loginPassword').value = 'pw';
-  await win.document.getElementById('loginBtn').click();
+  await win.document.getElementById('logoutBtn').click();
   await new Promise((r) => setTimeout(r, 0));
+  const logoutCall = env.fetchCalls.find((c) => /\/api\/logout$/.test(c.url));
+  assert.ok(logoutCall, '登出前必须调用服务端 POST /api/logout');
+  assert.equal(logoutCall.init.headers.Authorization, 'Bearer TOK-1');
   assert.equal(env.storageMap.has('authToken'), false);
-  assert.match(win.document.getElementById('statusBar').textContent, /管理员/);
+  assert.equal(win.document.getElementById('loginForm').classList.contains('hide'), false);
 });
 
-test('options 注册按钮 → tabs.create serverUrl/register', async () => {
-  const opened = [];
-  const env = makeEnv({ htmlText: readExtFile('options.html'), storage: { serverUrl: 'https://w.test/' },
-    onTabsCreate: (o) => opened.push(o.url) });
-  const win = await bootOptions(env);
-  await win.document.getElementById('registerBtn').click();
-  assert.equal(opened[0], 'https://w.test/register');
+test('options 单人模式不再有用户名输入框与注册按钮', () => {
+  const env = makeEnv({ htmlText: readExtFile('options.html'), storage: {} });
+  const win = loadOptions(env);
+  assert.equal(win.document.getElementById('loginUsername'), null);
+  assert.equal(win.document.getElementById('registerBtn'), null);
 });
 
 // ---- F29：AI 字段编辑器 + LLM 连接——本地存储（不再同步 /api/me/settings、不再经 worker 转发）----

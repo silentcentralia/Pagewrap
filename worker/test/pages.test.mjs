@@ -1,23 +1,17 @@
-// worker/test/pages.test.mjs
-// 回归测试（规则 5）：/register、/login、/admin、/app 页面脚本必须是合法 JS，
-// 且 /admin、/app 仅用安全 DOM API 渲染服务端数据（防账户域存储型 XSS）并携带 CSP/安全响应头。
+// worker/test/pages.test.mjs — 单人管理页 /login、/app、/privacy 脚本合法性、Cookie 鉴权与安全头回归
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
 import { handlePage } from "../src/pages.js";
 
-async function scriptOf(path) {
-  const res = await handlePage(path);
+async function scriptOf(path, env = {}) {
+  const res = await handlePage(path, env);
   const html = await res.text();
   const m = html.match(/<script(?:\s+nonce="([^"]+)")?>([\s\S]*?)<\/script>/);
   assert.ok(m, `${path} 应含 <script> 块`);
   return { script: m[2], nonce: m[1] || null, res, html };
 }
 
-const SCRIPTED_PAGES = ["/register", "/login", "/admin", "/app"];
-const TABLE_PAGES = ["/admin", "/app"];
-
-/** 极简 DOM 模拟：用于验证 /admin 与 /app 脚本真实执行时的渲染与事件行为（不依赖 jsdom） */
 function createMockDom(ids = []) {
   class Node {
     constructor(tag) {
@@ -31,6 +25,7 @@ function createMockDom(ids = []) {
       this.target = "";
       this.rel = "";
       this.type = "";
+      this.value = "";
     }
     get textContent() {
       return this.children.length
@@ -48,19 +43,14 @@ function createMockDom(ids = []) {
         else if (it) this.children.push(it);
       }
     }
-    appendChild(child) {
-      this.append(child);
-      return child;
-    }
-    replaceChildren(...items) {
-      this.children = [];
-      this.append(...items);
-    }
-    addEventListener(type, fn) {
-      (this.listeners[type] ||= []).push(fn);
+    appendChild(child) { this.append(child); return child; }
+    replaceChildren(...items) { this.children = []; this.append(...items); }
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+    dispatch(type, ev = {}) {
+      for (const fn of this.listeners[type] || []) fn(ev);
     }
     click() {
-      for (const fn of this.listeners.click || []) fn();
+      this.dispatch("click");
       if (typeof this.onclick === "function") this.onclick();
     }
     findAll(tag) {
@@ -84,204 +74,149 @@ function createMockDom(ids = []) {
       getElementById: (id) => byId[id] || null,
       createElement: (tag) => new Node(tag.toLowerCase()),
       createTextNode,
-      createDocumentFragment: () => new Node("#fragment"),
+      createDocumentFragment: () => new Node("#fragment")
     }
   };
 }
 
-test("/settings 页废弃：返回提示文案且不再含字段编辑表单", async () => {
-  const res = await handlePage("/settings");
-  assert.equal(res.status, 200);
-  const html = await res.text();
-  assert.ok(html.includes("设置已迁移到浏览器扩展"), "含迁移提示");
-  assert.ok(!html.includes("id=\"llmApiKey\""), "不再有 LLM key 输入框");
+test("已移除页面 /register、/admin、/settings 返回 404", () => {
+  for (const p of ["/register", "/admin", "/settings"]) {
+    assert.equal(handlePage(p, {}).status, 404, `${p} 应返回 404`);
+  }
 });
 
-for (const p of SCRIPTED_PAGES) {
-  test(`${p} 页面脚本为合法 JS 且 CSP nonce 与响应头匹配`, async () => {
-    const { script, nonce, res } = await scriptOf(p);
-    assert.doesNotThrow(() => new vm.Script(script), `${p} 脚本应能被浏览器解析`);
-    assert.ok(nonce && nonce.length >= 16, `${p} <script> 应携带随机 nonce`);
+for (const p of ["/login", "/app"]) {
+  test(`${p} 脚本为合法 JS、携带匹配 CSP nonce、完整安全头与隐私链接`, async () => {
+    const { script, nonce, res, html } = await scriptOf(p);
+    assert.doesNotThrow(() => new vm.Script(script), `${p} 脚本应合法`);
+    assert.ok(nonce && nonce.length >= 16);
     const csp = res.headers.get("content-security-policy") || "";
-    assert.ok(csp.includes(`script-src 'nonce-${nonce}'`), `${p} CSP 应匹配脚本 nonce`);
-    assert.ok(csp.includes("frame-ancestors 'none'"), `${p} CSP 应禁止被嵌入`);
+    assert.ok(csp.includes(`script-src 'nonce-${nonce}'`));
+    assert.ok(csp.includes("frame-ancestors 'none'"));
     assert.equal(res.headers.get("x-frame-options"), "DENY");
     assert.equal(res.headers.get("x-content-type-options"), "nosniff");
     assert.equal(res.headers.get("referrer-policy"), "no-referrer");
+    assert.equal(res.headers.get("cache-control"), "no-store");
+    assert.ok(html.includes('href="/privacy"'));
+    assert.ok(!script.includes("innerHTML"), "禁止 innerHTML");
+    assert.ok(!script.includes("localStorage"), "不再使用 localStorage 存 token");
   });
 }
 
-for (const p of TABLE_PAGES) {
-  test(`${p} 不使用 innerHTML 拼接或内联 onclick（防账户域存储型 XSS）`, async () => {
-    const { script } = await scriptOf(p);
-    assert.ok(!script.includes("innerHTML"), `${p} 不应使用 innerHTML`);
-    assert.ok(!/onclick\s*=/.test(script.replace(/\.onclick\s*=/g, "")), `${p} 不应拼接内联 onclick 属性`);
-  });
-}
+test("/login 页面仅输密码、无用户名与注册入口，提交走 Cookie 模式并带 X-Requested-With", async () => {
+  const { script, html } = await scriptOf("/login");
+  assert.ok(!html.includes('id="username"'), "不应有用户名输入框");
+  assert.ok(!html.includes("/register"), "不应有注册链接");
 
-test("/admin 运行时安全渲染：含 HTML 标签与引号的标题/归属只作纯文本，按钮回调正确编码", async () => {
-  const { script } = await scriptOf("/admin");
-  const { document, byId } = createMockDom(["users", "shares", "msg", "migrate"]);
+  const { document, byId } = createMockDom(["loginForm", "password", "btn", "msg"]);
+  byId.password.value = "my-secret";
   const calls = [];
-  const untrustedTitle = `<img src=x onerror="steal()">'<b>bold</b>`;
-  const untrustedOwner = `<svg onload="x">`;
-  const weirdId = `id'"><a/b`;
+  const loc = { href: "/login" };
 
-  const fetchMock = async (path, opts = {}) => {
-    calls.push({ path, method: opts.method || "GET" });
-    if (path === "/api/admin/users") {
-      return {
-        ok: true, status: 200,
-        json: async () => ({
-          users: [
-            { id: 1, username: "admin", status: "approved", shareCount: 0 },
-            { id: 2, username: "alice", status: "pending", shareCount: 3 }
-          ]
-        })
-      };
-    }
-    if (path === "/api/admin/shares") {
-      return {
-        ok: true, status: 200,
-        json: async () => ({
-          shares: [
-            { shortId: weirdId, title: untrustedTitle, owner: untrustedOwner, createdAt: "2026-09-22T00:00:00Z" }
-          ]
-        })
-      };
-    }
-    return { ok: true, status: 200, json: async () => ({ success: true }) };
-  };
-
-  const sandbox = {
+  vm.runInNewContext(script, {
     document,
-    localStorage: { getItem: (k) => (k === "ws_admin_token" ? "adm-tok" : null) },
-    fetch: fetchMock,
-    encodeURIComponent,
-    location: { href: "" },
-  };
-  vm.runInNewContext(script, sandbox);
+    location: loc,
+    fetch: async (path, opts) => {
+      calls.push({ path, opts });
+      return { ok: true, status: 200, json: async () => ({ success: true }) };
+    }
+  });
+
+  byId.loginForm.dispatch("submit", { preventDefault() {} });
   await new Promise(r => setImmediate(r));
 
-  const sharesTable = byId.shares;
-  assert.equal(sharesTable.findAll("img").length, 0, "不可信标题不应生成 <img> 节点");
-  assert.equal(sharesTable.findAll("svg").length, 0, "不可信归属不应生成 <svg> 节点");
-  const links = sharesTable.findAll("a");
-  assert.equal(links.length, 1);
-  assert.equal(links[0].textContent, untrustedTitle, "标题应原样作为纯文本渲染");
-  assert.equal(links[0].href, "/" + encodeURIComponent(weirdId), "shortId 应经 URL 编码");
-  assert.equal(links[0].rel, "noopener noreferrer");
-
-  const delBtn = sharesTable.findAll("button")[0];
-  delBtn.click();
-  await new Promise(r => setImmediate(r));
-  assert.ok(
-    calls.some(c => c.method === "DELETE" && c.path === "/api/admin/shares/" + encodeURIComponent(weirdId)),
-    "点击删除按钮应调用编码后的删除接口"
-  );
-
-  const approveBtn = byId.users.findAll("button")[0];
-  approveBtn.click();
-  await new Promise(r => setImmediate(r));
-  assert.ok(
-    calls.some(c => c.method === "POST" && c.path === "/api/admin/users/2/approve"),
-    "点击批准按钮应调用审批接口"
-  );
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].path, "/api/login");
+  assert.equal(calls[0].opts.credentials, "same-origin");
+  assert.equal(calls[0].opts.headers["X-Requested-With"], "1");
+  assert.deepEqual(JSON.parse(calls[0].opts.body), { password: "my-secret", mode: "cookie" });
+  assert.equal(loc.href, "/app");
 });
 
-test("/app 运行时安全渲染：含 HTML 标签与引号的标题/链接只作纯文本且复制/删除回调安全", async () => {
-  const { script } = await scriptOf("/app");
-  const { document, byId } = createMockDom(["shares", "msg", "copyToken", "logout"]);
+test("/app 页面使用 Cookie 同源鉴权、无复制 Token 按钮、使用 shareUrl 外链且渲染防 XSS", async () => {
+  const { script, html } = await scriptOf("/app");
+  assert.ok(!html.includes("copyToken"), "不再提供复制 API Token 按钮");
+  assert.ok(!script.includes("location.hash"), "不再读取 /app#<token>");
+
+  const { document, byId } = createMockDom(["shares", "msg", "logout"]);
   const calls = [];
   const copied = [];
   const untrustedTitle = `<script>alert(1)</script>'"><img src=x>`;
-  const shareUrl = `https://share.example.com/abc'"><script>`;
+  const shareUrl = `https://share.example.com/abc123456789`;
+  const loc = { href: "/app" };
 
-  const fetchMock = async (path, opts = {}) => {
-    calls.push({ path, method: opts.method || "GET" });
-    if (path === "/api/me/shares") {
-      return {
-        ok: true, status: 200,
-        json: async () => ({
-          shares: [
-            { shortId: "abc123456789", title: untrustedTitle, shareUrl, createdAt: "2026-09-22T00:00:00Z" }
-          ]
-        })
-      };
-    }
-    return { ok: true, status: 200, json: async () => ({ success: true }) };
-  };
-
-  const sandbox = {
+  vm.runInNewContext(script, {
     document,
-    localStorage: { getItem: (k) => (k === "ws_user_token" ? "usr-tok" : null), setItem() {}, removeItem() {} },
-    location: { hash: "", href: "" },
-    history: { replaceState() {} },
-    navigator: { clipboard: { writeText: async (t) => { copied.push(t); } } },
-    fetch: fetchMock,
+    location: loc,
+    navigator: { clipboard: { writeText: async (t) => copied.push(t) } },
     encodeURIComponent,
-  };
-  vm.runInNewContext(script, sandbox);
+    fetch: async (path, opts = {}) => {
+      calls.push({ path, method: opts.method || "GET", opts });
+      if (path === "/api/me/shares") {
+        return {
+          ok: true, status: 200,
+          json: async () => ({
+            shares: [{ shortId: "abc123456789", title: untrustedTitle, shareUrl, createdAt: "2026-12-29T00:00:00Z" }]
+          })
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ success: true }) };
+    }
+  });
   await new Promise(r => setImmediate(r));
 
-  const sharesTable = byId.shares;
-  assert.equal(sharesTable.findAll("script").length, 0, "不可信标题不应生成 <script> 节点");
-  assert.equal(sharesTable.findAll("img").length, 0, "不可信标题不应生成 <img> 节点");
-  const links = sharesTable.findAll("a");
-  assert.equal(links.length, 1);
-  assert.equal(links[0].textContent, untrustedTitle, "标题应原样作为纯文本渲染");
+  assert.equal(calls[0].opts.credentials, "same-origin");
+  assert.equal(calls[0].opts.headers["X-Requested-With"], "1");
 
-  const [copyBtn, delBtn] = sharesTable.findAll("button");
+  const table = byId.shares;
+  assert.equal(table.findAll("script").length, 0);
+  assert.equal(table.findAll("img").length, 0);
+  const links = table.findAll("a");
+  assert.equal(links.length, 1);
+  assert.equal(links[0].textContent, untrustedTitle);
+  assert.equal(links[0].href, shareUrl, "必须直接指向内容域 shareUrl（双域互不跳转）");
+
+  const [copyBtn, delBtn] = table.findAll("button");
   copyBtn.click();
   await new Promise(r => setImmediate(r));
-  assert.deepEqual(copied, [shareUrl], "复制按钮应按原值复制 shareUrl，不受引号破坏");
+  assert.deepEqual(copied, [shareUrl]);
 
   delBtn.click();
   await new Promise(r => setImmediate(r));
-  assert.ok(
-    calls.some(c => c.method === "DELETE" && c.path === "/api/me/shares/abc123456789"),
-    "删除按钮应调用个人删除接口"
-  );
+  assert.ok(calls.some(c => c.method === "DELETE" && c.path === "/api/me/shares/abc123456789"));
+
+  byId.logout.click();
+  await new Promise(r => setImmediate(r));
+  assert.ok(calls.some(c => c.method === "POST" && c.path === "/api/logout"));
+  assert.equal(loc.href, "/login");
 });
 
-// ---- F45 隐私政策页 /privacy ----
+test("/app 未登录收到 401 自动跳回 /login", async () => {
+  const { script } = await scriptOf("/app");
+  const { document } = createMockDom(["shares", "msg", "logout"]);
+  const loc = { href: "/app" };
+  vm.runInNewContext(script, {
+    document,
+    location: loc,
+    encodeURIComponent,
+    fetch: async () => ({ ok: false, status: 401, json: async () => ({ error: "未登录" }) })
+  });
+  await new Promise(r => setImmediate(r));
+  assert.equal(loc.href, "/login");
+});
 
-test("/privacy：返回 200 且含商店要求的关键段落（数据类别/删除方式/第三方/联系方式）", async () => {
-  const res = await handlePage("/privacy", {});
+test("/privacy: 静态无脚本、动态展示自定义域与联系方式且 HTML 转义", async () => {
+  const res = handlePage("/privacy", {
+    ACCOUNT_HOST: "mgr.my.site",
+    CONTENT_HOST: "s.my.site",
+    PRIVACY_CONTACT: 'ops<1>@my.site'
+  });
   assert.equal(res.status, 200);
-  assert.match(res.headers.get("content-type"), /text\/html/);
-  assert.ok((res.headers.get("content-security-policy") || "").includes("script-src 'none'"), "静态政策页应禁脚本");
+  assert.ok((res.headers.get("content-security-policy") || "").includes("script-src 'none'"));
   const html = await res.text();
-  for (const needle of [
-    "隐私政策",
-    "我们处理哪些数据",        // 数据类别表
-    "数据去向（第三方）",       // 第三方处理者
-    "你的权利与控制",          // 删除/导出
-    "删除账号",                // 账号删除路径
-    "不植入遥测",              // 无遥测声明（与商店数据用途勾选一致）
-    "English summary",        // 英文摘要（国际评审）
-    "生效日期",                // 生效日期
-    "privacy@example.com",   // 默认联系方式
-    'href="/app"',            // 删除分享入口
-  ]) {
-    assert.ok(html.includes(needle), `应包含「${needle}」`);
-  }
-  assert.ok(!/<script/i.test(html), "政策页不含脚本（纯静态文档）");
-});
-
-test("/privacy：联系方式可用 env.PRIVACY_CONTACT 覆盖且经 HTML 转义", async () => {
-  const html = await (await handlePage("/privacy", { PRIVACY_CONTACT: "ops@example.org" })).text();
-  assert.ok(html.includes("ops@example.org"), "使用配置的邮箱");
-  assert.ok(!html.includes("privacy@example.com"), "默认邮箱被替换");
-
-  const htmlEsc = await (await handlePage("/privacy", { PRIVACY_CONTACT: 'a"b<c>@example.org' })).text();
-  assert.ok(!htmlEsc.includes('<c>'), "PRIVACY_CONTACT 应经 HTML 转义");
-  assert.ok(htmlEsc.includes('&lt;c&gt;'), "包含转义后的实体");
-});
-
-test("注册/登录/管理/我的剪辑页脚都含隐私政策链接（商店要求可发现）", async () => {
-  for (const p of ["/register", "/login", "/admin", "/app"]) {
-    const html = await (await handlePage(p, {})).text();
-    assert.ok(html.includes('href="/privacy"'), `${p} 页脚应有隐私政策链接`);
-  }
+  assert.ok(!/<script/i.test(html));
+  assert.ok(html.includes("mgr.my.site"));
+  assert.ok(html.includes("s.my.site"));
+  assert.ok(html.includes("ops&lt;1&gt;@my.site"));
+  assert.ok(!html.includes("account.example.com"));
 });

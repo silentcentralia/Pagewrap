@@ -204,15 +204,12 @@
         <div class="section">
           <div class="section-title">账户</div>
           <div id="loginForm">
-            <label>用户名</label>
-            <input type="text" id="loginUsername" autocomplete="username">
-            <label>密码</label>
-            <input type="password" id="loginPassword" autocomplete="current-password">
+            <label>管理员密码</label>
+            <input type="password" id="loginPassword" autocomplete="current-password" placeholder="输入自建服务的 ADMIN_PASSWORD">
             <button id="loginBtn" class="btn-primary">登录</button>
-            <button id="registerBtn" class="btn-link" style="margin-top:8px">注册账号（跳转网页）</button>
           </div>
           <div id="loggedInView" class="hide">
-            <p>已登录：<b id="currentUsername"></b></p>
+            <p>已登录</p>
             <button id="logoutBtn" class="btn-secondary">退出登录</button>
           </div>
         </div>
@@ -314,7 +311,7 @@
           <ul class="privacy-list">
             <li><b>抓取的网页内容</b>（HTML/文本/图片/元数据）：仅在你点击抓取后从当前标签页读取，上传到你配置的分享服务器以生成分享链接。</li>
             <li><b>AI 摘要 / 网页问答</b>：页面文本与你的提问直接发送到<b>你自己配置</b>的 AI 服务商；<b>API Key 只保存在本机</b>（chrome.storage.local），只发往该端点，不会上传到分享服务器。</li>
-            <li><b>账号与登录</b>：用户名、密码、会话 Token 用于访问你的分享工作区（密码与 Token 在服务器侧只存哈希）。</li>
+            <li><b>账号与登录</b>：管理员密码与会话 Token 用于访问你自建的分享服务（服务器侧仅存会话哈希）。</li>
             <li><b>本机设置</b>：服务器地址、AI 配置、摘要字段、抓取偏好——只存本机。</li>
           </ul>
           <p style="font-size:12.5px;margin:8px 0 0"><a id="privacyPolicyLink" href="#" target="_blank" rel="noopener">查看完整隐私政策</a></p>

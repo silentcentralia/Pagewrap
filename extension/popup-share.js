@@ -12,40 +12,57 @@
  * 副作用纪律：只有 popup-shell.js 有顶层副作用（addEventListener / wireFrame / DOMContentLoaded），
  * 其它模块必须是「声明即全部」——这样加载顺序不会变成隐藏依赖。
  */
-// 保存并生成链接：上传 { ...currentCapture, summaryJson }（摘要先行，不重复调 LLM）
-// 分享部分仍需服务器地址 + 登录；未配置时给出明确提示（F29 起抓取/摘要已不依赖服务器）。
+// 保存并生成链接：全模式统一拼装成品单 HTML 后按白名单字段上传到 POST /api/upload（不携带 headings/paragraphs）
+// 分享部分需自建服务器地址 + 管理员登录（F29 起抓取/摘要已不依赖服务器）。
 async function saveShare() {
   if (!currentCapture) {
     showCaptureStatus('请先抓取内容', 'error');
     return;
   }
-  // F57 归属：本次上传（与生成的链接）属于这份抓取所在的 tab——上传期间切走时结果归回原 tab，
-  // 不写进当前展示的别人面板。
   const ownerTabId = captureOwnerTabId(currentCapture);
-  const config = configCache || await loadConfig();
-  // F50：不再要求必须配置服务器地址——未配置时回退生产默认值（自建实例在设置页覆盖即可）
-  // F33b：上传状态放进「保存并生成链接」按钮内——点击后按钮内容变为上传进度（经 applyBusyDom）
-  setTabBusy('upload', ownerTabId, true);
-  // 网页问答（F37）：逐轮勾选的对话随分享上传（全部未勾选/无对话 → null 不上传）
-  const qaJson = buildQaJson();
-  let data = { ...currentCapture, summaryJson: currentSummary, qaJson };
-  delete data.headings; // heading 清单仅供建提示词用（F36），不随分享上传
-  delete data.paragraphs; // 段落锚点清单同上（F36 迭代三），不随分享上传
-  if (currentCapture.mode === 'full') {
-    // full 模式：拼分享页外壳（信息栏 + meta + 字段区 + 问答区 + 排序脚本）成最终 HTML，走 multipart /api/upload（wrapped）
-    data = { ...data, wrapped: true, html: assembleFullShareHtml(currentCapture.html, currentCapture.meta, currentSummary, currentCapture.title, qaJson) };
+  if (isTabBusy('upload', ownerTabId)) return;
+  await loadConfig();
+  const serverUrl = effectiveServerUrl();
+  if (!serverUrl) {
+    showCaptureStatus('请先在设置页填写分享服务地址', 'error', ownerTabId);
+    chrome.runtime.openOptionsPage();
+    return;
   }
-  const uploadResult = await uploadToServer(data, effectiveServerUrl());
-  setTabBusy('upload', ownerTabId, false);
-  if (!uploadResult.success) {
-    if (uploadResult.authExpired) {
+  setTabBusy('upload', ownerTabId, true);
+  let uploadResult;
+  try {
+    const qaJson = buildQaJson();
+    const wrappedHtml = assembleFullShareHtml(
+      currentCapture.html,
+      currentCapture.meta,
+      currentSummary,
+      currentCapture.title,
+      qaJson
+    );
+    const data = {
+      title: currentCapture.title,
+      url: currentCapture.url,
+      meta: currentCapture.meta,
+      summaryJson: currentSummary,
+      wrapped: true,
+      html: wrappedHtml
+    };
+    uploadResult = await uploadToServer(data, serverUrl);
+  } finally {
+    setTabBusy('upload', ownerTabId, false);
+  }
+  if (!uploadResult || !uploadResult.success) {
+    if (uploadResult && uploadResult.authExpired) {
       await handleAuthExpired(ownerTabId);
       return;
     }
-    showCaptureStatus(uploadResult.error || '上传失败', 'error', ownerTabId);
+    showCaptureStatus((uploadResult && uploadResult.error) || '上传失败', 'error', ownerTabId);
     return;
   }
-  // 成功：结果按钮在顶栏把「保存」替换为「打开链接 + 复制链接」（不再弹成功提示）
+  if (!uploadResult.data || !uploadResult.data.shareUrl) {
+    showCaptureStatus('上传失败：服务端未返回分享链接', 'error', ownerTabId);
+    return;
+  }
   setShareResult(ownerTabId, uploadResult.data.shareUrl);
 }
 
@@ -115,18 +132,17 @@ async function copyToClipboard(text) {
 function renderAccountState() {
   const loggedIn = !!(configCache && configCache.authToken);
   const state = document.getElementById('accountState');
-  state.textContent = loggedIn ? '已登录：' + (configCache.authUsername || '') : '未登录';
+  state.textContent = loggedIn ? '已登录' : '未登录';
   document.getElementById('openLibrary').classList.toggle('primary', loggedIn);
   saveBtn.classList.toggle('primary', loggedIn);
 }
 
 // 认证过期处理（401）：清 token 后引导打开设置页重新登录
 async function handleAuthExpired(tabId = panelTabId) {
-  // 区分「从未登录」与「登录过期」：首次使用的用户看到「已过期」会困惑（F50 首次引导）
   const hadToken = !!(configCache && configCache.authToken);
   await chrome.storage.local.remove(['authToken', 'authUsername']);
   if (configCache) { delete configCache.authToken; delete configCache.authUsername; }
   renderAccountState();
-  showCaptureStatus(hadToken ? '登录已过期，请到设置页重新登录' : '请先在设置页登录（或注册）后再保存分享', 'error', tabId);
+  showCaptureStatus(hadToken ? '登录已过期，请到设置页重新登录' : '请先在设置页登录后再保存分享', 'error', tabId);
   chrome.runtime.openOptionsPage();
 }

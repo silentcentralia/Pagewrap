@@ -290,53 +290,29 @@ test("Chrome（无 browser 全局）: 不注册 action.onClicked，setPanelBehav
   assert.equal(setPanelBehaviorCalls, 2, 'onStartup 内调用 setPanelBehavior');
 });
 
-test("U-09 SW 不注册 storage.onChanged，右键菜单每次按需直读存储最新配置", async () => {
+test("U-09 SW 不注册 storage.onChanged，getConfig 每次按需直读存储最新配置", async () => {
   const env = makeEnv({ storage: { serverUrl: 'https://first.test', includeImages: false, authToken: 'TOK1' } });
-  loadBackground(env);
+  const win = loadBackground(env);
   assert.equal(env.storageChangedListeners.length, 0, 'background.js 不注册 storage.onChanged（避免无关存储写入唤醒 SW）');
 
-  const sentMsgs = [];
-  const uploadedUrls = [];
-  const uploadedTokens = [];
-  env.window.chrome.tabs.sendMessage = (id, m, cb) => {
-    sentMsgs.push(m);
-    if (cb) cb({ success: true, data: { title: 't', html: '<p>x</p>' } });
-  };
-  env.window.fetch = async (url, init) => {
-    uploadedUrls.push(String(url));
-    uploadedTokens.push(init && init.headers ? init.headers.Authorization : null);
-    return { ok: true, status: 200, json: async () => ({ shareUrl: 'https://share.test/1' }) };
-  };
+  assert.deepEqual({ ...(await win.getConfig()) }, { serverUrl: 'https://first.test', includeImages: false, authToken: 'TOK1' });
 
-  await env.contextMenuClickListeners[0]({ menuItemId: 'sharePage' }, { id: 1 });
-  await new Promise((r) => setTimeout(r, 0));
-  assert.equal(sentMsgs[0].includeImages, false);
-  assert.equal(uploadedUrls[0], 'https://first.test/api/share');
-  assert.equal(uploadedTokens[0], 'Bearer TOK1');
-
-  // 直接修改存储且不触发任何 storage.onChanged：下次右键菜单应立刻读到最新配置
+  // 直接修改存储且不触发 storage.onChanged：下次读取立即拿到最新值
   env.storageMap.set('includeImages', true);
-  env.storageMap.set('serverUrl', 'https://second.test');
+  env.storageMap.set('serverUrl', 'https://second.test/');
   env.storageMap.set('authToken', 'TOK2');
-
-  await env.contextMenuClickListeners[0]({ menuItemId: 'sharePage' }, { id: 2 });
-  await new Promise((r) => setTimeout(r, 0));
-  assert.equal(sentMsgs[1].includeImages, true, '按需直读最新 includeImages');
-  assert.equal(uploadedUrls[1], 'https://second.test/api/share', '按需直读最新 serverUrl');
-  assert.equal(uploadedTokens[1], 'Bearer TOK2', '按需直读最新 authToken');
+  assert.deepEqual({ ...(await win.getConfig()) }, { serverUrl: 'https://second.test', includeImages: true, authToken: 'TOK2' });
 });
 
-// ---- 2026-09-21 修复：右键菜单 includeImages / 菜单重建 / 通知 iconUrl ----
-test("右键菜单：includeImages 读存储真实值（true → 内嵌图片；未设置 → false）", async () => {
-  // 曾经 getConfig 只读 serverUrl/authToken，config.includeImages 恒 undefined → 右键分享永远不内嵌图片
-  for (const [stored, expected] of [[true, true], [undefined, false]]) {
-    const env = makeEnv({ storage: stored === undefined ? { serverUrl: 'https://w.test' } : { serverUrl: 'https://w.test', includeImages: stored } });
-    loadBackground(env);
-    const sent = [];
-    env.window.chrome.tabs.sendMessage = async (id, m) => { sent.push(m); return { success: true, data: { title: 't', html: '<p>x</p>' } }; };
-    for (const fn of env.contextMenuClickListeners) await fn({ menuItemId: 'sharePage' }, { id: 1 });
-    assert.equal(sent[0].includeImages, expected, `存储 includeImages=${stored} → capture 消息 ${expected}`);
-  }
+test("右键菜单：本分支提示改用侧栏分享，不触发已下线的 /api/share", async () => {
+  const env = makeEnv({ storage: { serverUrl: 'https://w.test', includeImages: true } });
+  loadBackground(env);
+  let captureCalled = false;
+  env.window.chrome.tabs.sendMessage = async () => { captureCalled = true; return { success: true }; };
+  for (const fn of env.contextMenuClickListeners) await fn({ menuItemId: 'sharePage' }, { id: 1 });
+  assert.equal(captureCalled, false, '暂不直接发旧抓取上传');
+  assert.equal(env.notificationsCreated.length, 1);
+  assert.match(env.notificationsCreated[0].message, /侧栏/);
 });
 
 test("右键菜单：onInstalled（含 update）先 removeAll 再 create 两项（防 duplicate id）", async () => {

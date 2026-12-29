@@ -59,30 +59,34 @@ var qaStreaming = false;      // 一轮问答进行中（提问/流式接收，�
 // 轮次上限（2026-09-16 用户裁定）：多轮每问都带全文历史，token 随轮次线性涨，封顶防失控
 const QA_MAX_TURNS = 20;
 
-// 生产账户域地址（F50）：安装默认值 + 隐私政策链接回退 + 运行时回退（存储里为空也仍开箱可用）。
-// 注意是**账户域**（登录/API/我的剪辑）；分享链接落在内容域 share.example.com（F43 隔离）。
-// 与 background.js / options.js 的同名字面量同源（跨文件守卫测试盯着）。
-
-// 生产账户域地址（F50）：安装默认值 + 隐私政策链接回退 + 运行时回退（存储里为空也仍开箱可用）。
-// 注意是**账户域**（登录/API/我的剪辑）；分享链接落在内容域 share.example.com（F43 隔离）。
-// 与 background.js / options.js 的同名字面量同源（跨文件守卫测试盯着）。
-const DEFAULT_SERVER_URL = 'https://account.example.com';
-
-/** 实际使用的分享服务器地址：用户配置优先，未配置则回落生产默认值 */
+/** 实际使用的分享服务器地址：仅取用户配置的自建服务域名，未配置返回空串 */
 
 function effectiveServerUrl() {
   const cfg = configCache || {};
-  return String(cfg.serverUrl || '').trim().replace(/\/+$/, '') || DEFAULT_SERVER_URL;
+  return String(cfg.serverUrl || '').trim().replace(/\/+$/, '');
 }
 
 function privacyPolicyUrl() {
-  return effectiveServerUrl() + '/privacy';
+  const base = effectiveServerUrl();
+  return base ? base + '/privacy' : '';
+}
+
+function syncPrivacyPolicyLink() {
+  if (!privacyPolicyLinkEl) return;
+  const href = privacyPolicyUrl();
+  if (href) {
+    privacyPolicyLinkEl.href = href;
+    privacyPolicyLinkEl.hidden = false;
+  } else {
+    privacyPolicyLinkEl.href = '#';
+    privacyPolicyLinkEl.hidden = true;
+  }
 }
 
 async function initPrivacyNotice() {
   const notice = privacyNoticeEl;
   if (!notice) return;
-  if (privacyPolicyLinkEl) privacyPolicyLinkEl.href = privacyPolicyUrl();
+  syncPrivacyPolicyLink();
 
   let acked = false;
   try {
@@ -683,12 +687,13 @@ var summaryProg = makeProgFacade('summary');
 
 var qaProg = makeProgFacade('qa');
 
-// 加载配置
+// 加载配置（回写 configCache，避免首次保存时 effectiveServerUrl 读不到配置）
 async function loadConfig() {
   if (configCache) return configCache;
   try {
-    const result = await chrome.storage.local.get(['serverUrl', 'includeImages', 'extractionMethod', 'authToken', 'authUsername']);
-    return result;
+    const result = await chrome.storage.local.get(['serverUrl', 'includeImages', 'extractionMethod', 'authToken']);
+    configCache = result || {};
+    return configCache;
   } catch (error) {
     console.error('Load config error:', error);
     return {};

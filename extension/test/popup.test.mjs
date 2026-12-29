@@ -38,13 +38,13 @@ test('1 renderAccountState: 未登录 → accountState=未登录、我的剪辑/
   assert.equal(win.document.getElementById('saveBtn').classList.contains('primary'), false, '未登录保存按钮无主题色');
 });
 
-test('1b renderAccountState: 已登录（authToken+authUsername）→ 已登录：alice、我的剪辑/保存按钮主题色（primary）', async () => {
+test('1b renderAccountState: 已登录（authToken）→ 已登录、我的剪辑/保存按钮主题色（primary）', async () => {
   const env = makeEnv({
-    storage: { serverUrl: 'https://w.test', includeImages: false, authToken: 'T', authUsername: 'alice' },
+    storage: { serverUrl: 'https://w.test', includeImages: false, authToken: 'T' },
   });
   const win = await bootPopup(env);
   win.renderAccountState();
-  assert.equal(win.document.getElementById('accountState').textContent, '已登录：alice');
+  assert.equal(win.document.getElementById('accountState').textContent, '已登录');
   assert.equal(win.document.getElementById('openLibrary').classList.contains('primary'), true, '已登录我的剪辑主题色');
   assert.equal(win.document.getElementById('saveBtn').classList.contains('primary'), true, '已登录保存按钮主题色');
   assert.equal(win.document.getElementById('saveBtn').style.display, '', '保存按钮始终显示');
@@ -79,15 +79,14 @@ test('1c storage.onChanged: 设置页登录 → 面板账户态自动刷新为�
   const win = await bootPopup(env);
   assert.equal(win.document.getElementById('accountState').textContent, '未登录', '前置：初始未登录');
 
-  // 模拟在 options 页登录：token/username 写入 storage 并由浏览器广播 onChanged
+  // 模拟在 options 页登录：token 写入 storage 并由浏览器广播 onChanged
   env.storageMap.set('authToken', 'T');
-  env.storageMap.set('authUsername', 'alice');
   for (const fn of env.storageChangedListeners) {
-    fn({ authToken: { oldValue: null, newValue: 'T' }, authUsername: { oldValue: null, newValue: 'alice' } }, 'local');
+    fn({ authToken: { oldValue: null, newValue: 'T' } }, 'local');
   }
   await new Promise((r) => setTimeout(r, 0)); // 等 onChanged 回调里 await loadConfig 微任务跑完
 
-  assert.equal(win.document.getElementById('accountState').textContent, '已登录：alice', '登录后账户条应立即刷新');
+  assert.equal(win.document.getElementById('accountState').textContent, '已登录', '登录后账户条应立即刷新');
 
   // 保存应带刷新后的 token（否则空 token → server 401 → handleAuthExpired 踢回登录页）
   let captured = null;
@@ -349,23 +348,24 @@ test('F33c 回归：保存并生成链接成功后重抓取 → 保存按钮文�
   assert.equal(save.style.display, '', '重抓取后保存按钮可见');
 });
 
-// ---- 单测 3: 我的剪辑按钮 → /app#token（已登录）；无 serverUrl → 提示 ----
-test('3 openLibrary 已登录 → tabs.create <serverUrl>/app#<token>', async () => {
+// ---- 单测 3: 我的剪辑按钮 → /app（Cookie 独立登录，不再透传 #<token>）；无 serverUrl → 提示 ----
+test('3 openLibrary 已配置 serverUrl → tabs.create <serverUrl>/app（无 #<token>）', async () => {
   const opened = [];
-  const env = makeEnv({ storage: { serverUrl: 'https://w.test/', authToken: 'T', authUsername: 'u' },
+  const env = makeEnv({ storage: { serverUrl: 'https://w.test/', authToken: 'T' },
     onTabsCreate: (o) => opened.push(o.url) });
   const win = await bootPopup(env);
   win.document.getElementById('openLibrary').click();
-  assert.equal(opened[0], 'https://w.test/app#T', '应打开 <serverUrl>/app#<token>');
+  assert.equal(opened[0], 'https://w.test/app', '应打开 <serverUrl>/app 且不透传 token');
 });
 
-// F50 起行为变更：未配置 serverUrl 也回退生产默认地址（开箱可用），未登录则 hash 为空
-test('3b openLibrary 未登录/无 serverUrl → 用默认地址打开 /app（不再提示）', async () => {
+test('3b openLibrary 未配置 serverUrl → 提示填写并打开设置页', async () => {
   const opened = [];
-  const env = makeEnv({ storage: {}, onTabsCreate: (o) => opened.push(o.url) });
+  let openedOptions = 0;
+  const env = makeEnv({ storage: {}, onTabsCreate: (o) => opened.push(o.url), onOpenOptionsPage: () => { openedOptions++; } });
   const win = await bootPopup(env);
   win.document.getElementById('openLibrary').click();
-  assert.deepEqual(opened, ['https://account.example.com/app#'], '回退默认地址，无 token 时 hash 为空');
+  assert.deepEqual(opened, []);
+  assert.equal(openedOptions, 1);
 });
 
 // ---- 单测 4: uploadToServer 带 token（popup 侧 → background via runtime.sendMessage）----
@@ -716,19 +716,19 @@ test("C1 未配置 serverUrl 也能抓取并渲染预览（F29 抓取纯本地�
   assert.equal(win.document.getElementById("summaryBtn").disabled, false, "抓取后摘要按钮启用");
 });
 
-// F50 起行为变更：未配置 serverUrl 时回退生产默认地址 → 不再有「请先配置服务器地址」守卫，
-// 保存会真的走上传（此处未 mock runtime.sendMessage → 默认返回 {success:false,error:'no mock'}）
-test("C2 未配置 serverUrl 点保存 → 走默认地址上传（不再拦「请先配置服务器地址」）", async () => {
-  const env = makeEnv({ storage: { includeImages: false } });
+test("C2 未配置 serverUrl 点保存 → 拦截提示并打开设置页", async () => {
+  let openedOptions = 0;
+  const env = makeEnv({ storage: { includeImages: false }, onOpenOptionsPage: () => { openedOptions++; } });
   const win = await bootPopup(env);
   let sentTo = null;
   env.window.chrome.runtime.sendMessage = (m) => { sentTo = m; return Promise.resolve({ success: true, data: { shareUrl: 'https://share.example.com/abc1234567' } }); };
   win.currentCapture = FIXTURE;
-  win.document.getElementById("saveBtn").disabled = false; // jsdom 吞 disabled 点击，直接测守卫
+  win.document.getElementById("saveBtn").disabled = false;
   win.document.getElementById("saveBtn").click();
   await new Promise((r) => setTimeout(r, 0));
-  assert.equal(sentTo && sentTo.serverUrl, 'https://account.example.com', '上传使用默认服务器地址');
-  assert.match(win.document.getElementById("shareUrl").href, /share\.example\.com\/abc1234567/, '结果链接来自上传响应');
+  assert.equal(sentTo, null, '未配置地址不得发上传请求');
+  assert.equal(openedOptions, 1, '引导打开设置页');
+  assert.match(win.document.getElementById("captureStatusText").textContent, /分享服务地址/);
 });
 
 // ---- Bug 修复回归（2026-08-05）：summaryBtn 需先抓取才可点；/api/summarize 请求超时不无限 loading ----
@@ -893,23 +893,25 @@ test("P8b 失败分类：HTTP 500 → 服务端错误；HTTP 401 → 检查 API 
   assert.match(win.document.getElementById("summaryStatus").textContent, /API Key/, "4xx 应提示检查 Key/Base/模型");
 });
 
-// ---- T7 full 自包含：popup 拼分享页外壳 + full 保存 multipart（wrapped）----
+// ---- 分享页外壳组装（适配内容域 script-src 'none' 严格 CSP：零内联脚本/事件 + 纯 CSS 关闭与锚点偏移）----
 
-test('9 assembleFullShareHtml：信息栏 + meta + 字段区 + 排序脚本烘进最终 HTML', async () => {
+test('9 assembleFullShareHtml：信息栏（纯 CSS 关闭）+ meta + 字段区烘进最终 HTML，零内联脚本', async () => {
   const env = makeEnv({ storage: { serverUrl: 'https://w.test' } });
   const win = await bootPopup(env);
-  const meta = { site: '示例站', author: '张三' };
+  const meta = { site: '示例站', author: '张三', image: 'https://img.example/a.png' };
   const summary = { fields: { summary: 'S' }, formats: { summary: 'rich_text' }, labels: { summary: '摘要' } };
-  const final = win.assembleFullShareHtml('<html><head></head><body><p>正文</p></body></html>', meta, summary, '标题');
+  const final = win.assembleFullShareHtml('<html><head></head><body><header>站头</header><p>正文</p></body></html>', meta, summary, '标题');
   assert.ok(final.includes('web-share-info-bar'), '信息栏');
+  assert.ok(final.includes('ws-bar-close'), '纯 CSS 顶栏关闭开关');
+  assert.ok(final.includes('scroll-padding-top:64px'), '纯 CSS 锚点顶栏偏移');
   assert.ok(final.includes('示例站') && final.includes('张三'), 'meta 卡');
   assert.ok(final.includes('摘要') && final.includes('>S<'), '字段区');
-  assert.ok(final.includes('sortTable'), '排序脚本');
-  assert.ok(final.includes('<p>正文</p>'), '正文保留');
+  assert.ok(!/<script/i.test(final), '适配 script-src none：不含内联脚本');
+  assert.ok(!/\sonclick=|\sonerror=/i.test(final), '适配 script-src none：不含内联事件属性');
+  assert.ok(final.includes('<header>站头</header><p>正文</p>'), '不误匹配 <header> 且正文保留');
 });
 
-// ---- 2026-09-21 修复（B7）：表格排序改事件委托（内联 onclick 在扩展页被 MV3 CSP 拦掉）----
-test('9b assembleFullShareHtml：table 字段表头带 data-i 与委托排序脚本，无内联 onclick', async () => {
+test('9b assembleFullShareHtml：table 字段保留结构与 data-i，且无内联 onclick/script', async () => {
   const env = makeEnv({ storage: { serverUrl: 'https://w.test' } });
   const win = await bootPopup(env);
   const summary = {
@@ -919,47 +921,46 @@ test('9b assembleFullShareHtml：table 字段表头带 data-i 与委托排序脚
   };
   const final = win.assembleFullShareHtml('<html><head></head><body><p>正文</p></body></html>', {}, summary, '标题');
   assert.ok(final.includes('data-i="0"') && final.includes('data-i="1"'), '表头带列序 data-i');
-  assert.ok(final.includes('⇅'), '表头带排序提示符');
-  // 排序由烘进 HTML 的 SORT_SCRIPT 事件委托驱动，不再依赖内联 onclick
-  assert.ok(!final.includes('onclick="sortTable'), '表头无内联 onclick（CSP 会拦掉）');
-  assert.ok(final.includes('function sortTable(th)'), '排序脚本已烘进');
-  assert.ok(/addEventListener\('click',function\(ev\)\{[^]*?closest\('th\[data-i\]'\)/.test(final), '脚本含 th[data-i] 委托监听');
+  assert.ok(!final.includes('onclick='), '表头无内联 onclick');
+  assert.ok(!/<script/i.test(final), '云端分享页零脚本');
 });
 
-// ---- F36：分享页锚点跳转脚本烘进最终 HTML（含 <base> 页面的 href="#x" 逃逸拦截）----
-test('9c assembleFullShareHtml：锚点跳转脚本烘进 </body> 前（拦截 base 逃逸）', async () => {
+test('9c assembleFullShareHtml：大纲锚点链接保留且通过 CSS scroll-padding-top 避开顶栏', async () => {
   const env = makeEnv({ storage: { serverUrl: 'https://w.test' } });
   const win = await bootPopup(env);
-  const summary = { fields: { summary: 'S' }, formats: { summary: 'rich_text' }, labels: { summary: '摘要' } };
+  const summary = { fields: { outline: '## [章节](#ws-anc-1)' }, formats: { outline: 'outline' }, labels: { outline: '大纲' } };
   const final = win.assembleFullShareHtml('<html><head></head><body><h2 id="ws-anc-1">章节</h2></body></html>', {}, summary, '标题');
-  assert.ok(final.includes("a[href^=\"#\"]"), '锚点点击拦截脚本存在');
-  assert.ok(final.includes('scrollIntoView'), '带滚动定位逻辑');
-  const anchorIdx = final.indexOf('scrollIntoView');
-  assert.ok(anchorIdx !== -1 && anchorIdx < final.lastIndexOf('</body>'), '脚本位于 </body> 之前');
+  assert.ok(final.includes('href="#ws-anc-1"'), '保留原生锚点跳转链接');
+  assert.ok(final.includes('scroll-padding-top:64px'), 'CSS 原生避开固定顶栏');
+  assert.ok(!/<script/i.test(final), '零内联脚本');
 });
 
-test('10 saveShare full 模式：sendMessage 带 wrapped:true 与最终 HTML', async () => {
+test('10 saveShare 全模式统一：sendMessage 带 wrapped:true 与拼装后的成品 HTML', async () => {
   const env = makeEnv({ storage: { serverUrl: 'https://w.test', includeImages: false } });
   const win = await bootPopup(env);
   let posted = null;
   env.chrome.runtime.sendMessage = async (msg) => { if (msg.action === 'uploadContent') posted = msg.data; return { success: true, data: { shareUrl: 'https://w.test/abc' } }; };
-  win.currentCapture = { title: 't', url: 'u', text: 'x', html: '<html><head></head><body><p>正文</p></body></html>', meta: { site: 'S' }, mode: 'full' };
-  win.currentSummary = { fields: { summary: 'S' }, formats: { summary: 'rich_text' }, labels: { summary: '摘要' } };
-  await win.saveShare();
-  assert.equal(posted.wrapped, true, 'full 模式带 wrapped');
-  assert.ok(posted.html.includes('web-share-info-bar'), '上传的是拼好外壳的成品');
+  for (const mode of ['full', 'main', 'selection']) {
+    posted = null;
+    win.currentCapture = { title: 't', url: 'u', text: 'x', html: '<html><head></head><body><p>正文</p></body></html>', meta: { site: 'S' }, mode };
+    win.currentSummary = { fields: { summary: 'S' }, formats: { summary: 'rich_text' }, labels: { summary: '摘要' } };
+    await win.saveShare();
+    assert.equal(posted.wrapped, true, `${mode} 模式统一带 wrapped`);
+    assert.ok(posted.html.includes('web-share-info-bar'), `${mode} 模式上传拼好外壳的成品`);
+  }
 });
 
-test('11 background uploadContent wrapped：multipart POST /api/upload（FormData file 字段）', async () => {
+test('11 background uploadToServer：统一走 multipart POST /api/upload（FormData file 字段 + Bearer）', async () => {
   const env = makeEnv({ fetchMocks: [] });
   const win = loadBackground(env);
-  let sentBody, sentUrl;
-  env.window.fetch = async (url, init) => { sentUrl = url; sentBody = init.body; return { ok: true, status: 200, json: async () => ({ success: true, shortId: 'x', shareUrl: 'https://w.test/x' }) }; };
-  // 注：background.js 实际函数名为 uploadToServer（brief 中称 uploadContent）；FormData/Blob 断言用 env.window.*（jsdom 实例）
-  await win.uploadToServer({ html: '<p>x</p>', title: 't', wrapped: true, meta: { a: '1' }, summaryJson: { fields: {} } }, 'https://w.test', 'T');
-  assert.ok(sentUrl.endsWith('/api/upload'), '走 /api/upload');
+  let sentBody, sentUrl, sentHeaders;
+  env.window.fetch = async (url, init) => { sentUrl = url; sentBody = init.body; sentHeaders = init.headers; return { ok: true, status: 200, json: async () => ({ success: true, shortId: 'x', shareUrl: 'https://w.test/x' }) }; };
+  await win.uploadToServer({ html: '<p>x</p>', title: 't', url: 'https://origin.test', meta: { a: '1' }, summaryJson: { fields: {} } }, 'https://w.test', 'T');
+  assert.equal(sentUrl, 'https://w.test/api/upload', '统一走 /api/upload');
+  assert.equal(sentHeaders.Authorization, 'Bearer T');
   assert.ok(sentBody instanceof env.window.FormData, 'multipart FormData');
-  assert.equal(sentBody.get('wrapped'), '1');
+  assert.equal(sentBody.get('title'), 't');
+  assert.equal(sentBody.get('url'), 'https://origin.test');
   assert.equal(sentBody.get('file') instanceof env.window.Blob, true, 'html 作为 file');
 });
 
@@ -1340,17 +1341,14 @@ test("D6 sidepanel.html：状态/失败详情/结果链接按钮 id 均就绪", 
   }
 });
 
-test('13d background 右键菜单 capture → main/selection 跟随存储的 includeImages 值', async () => {
+test('13d background 右键菜单：本测试分支提示改用侧栏分享', async () => {
   const env = makeEnv({ storage: { serverUrl: 'https://w.test', includeImages: false } });
-  const win = loadBackground(env);
-  const sent = [];
-  env.window.chrome.tabs.sendMessage = async (id, m) => { sent.push(m); return { success: true, data: { title: 't', html: '<p>x</p>' } }; };
-  // 触发 onClicked 监听器（背景注册的 contextMenus.onClicked）
+  loadBackground(env);
   for (const fn of env.contextMenuClickListeners) {
     await fn({ menuItemId: 'sharePage' }, { id: 1 });
   }
-  assert.ok(sent.length, '右键菜单应发出 capture');
-  assert.equal(sent[0].includeImages, false, 'main/selection 跟随存储默认 false');
+  assert.equal(env.notificationsCreated.length, 1);
+  assert.match(env.notificationsCreated[0].message, /侧栏/);
 });
 
 test('13e popup 摘要预览 table：表头点击（事件委托）真的重排行序', async () => {
@@ -1937,18 +1935,13 @@ test('T5 大纲引导线：最外层品牌色阶最深（#c2d9b2），嵌套层�
 });
 
 test('T5b 引导线每级台阶 = HEADING_INDENT（RAIL_PAD 必须由 HEADING_INDENT 派生，不能被写死）', async () => {
-  // F51 拆分后渲染器（含 RAIL_* / HEADING_INDENT）在 popup-render.js，源码守卫改读该文件
   const src = fs.readFileSync(new URL('../popup-render.js', import.meta.url), 'utf8');
   assert.match(src, /const HEADING_INDENT = 12;/, 'HEADING_INDENT 仍是 12（改它等于改层级台阶）');
   assert.match(src, /const RAIL_PAD = HEADING_INDENT - RAIL_WIDTH;/, 'RAIL_PAD 由 HEADING_INDENT 派生，防止写死后与台阶脱钩');
   const env = makeEnv({});
   const win = await bootPopup(env);
-  assert.match(win.renderMarkdown('## A\n### B\n- b'), /border-left:2px solid #d6e6cd;padding-left:10px/, '样式表里确实有引导线（否则上面两条守卫空转）');
-  // 跨文件同源：插件侧栏与分享页（worker）是两条分享通道，色阶写歪一处就会出现两副外观
-  const workerSrc = fs.readFileSync(new URL('../../worker/src/util.js', import.meta.url), 'utf8');
-  const colorsIn = (s) => (s.match(/const RAIL_COLORS = \[([^\]]+)\]/) || [])[1]?.replace(/"/g, "'");
-  assert.ok(colorsIn(src), 'popup-render.js 里能找到 RAIL_COLORS');
-  assert.equal(colorsIn(src), colorsIn(workerSrc), '侧栏与分享页的引导线色阶逐字同源');
+  assert.match(win.renderMarkdown('## A\n### B\n- b'), /border-left:2px solid #d6e6cd;padding-left:10px/, '样式表里确实有引导线');
+  assert.match(src, /const RAIL_COLORS = \['#c2d9b2', '#d6e6cd', '#eaf2e6'\]/, '扩展端唯一渲染源保留品牌引导线色阶');
 });
 
 test('T6 字段间距 6→10px（大纲加了引导线后字段边界更硬）', async () => {
@@ -1959,25 +1952,24 @@ test('T6 字段间距 6→10px（大纲加了引导线后字段边界更硬）',
   assert.ok(!fields.includes('margin:6px 0'), '不再是 6px');
 });
 
-// ---- 字段名品牌绿（2026-09-11）：侧栏 / 烘进分享页的外壳 / worker 分享页三处同值，防单边改动 ----
-const WORKER_UTIL = fs.readFileSync(new URL('../../worker/src/util.js', import.meta.url), 'utf8');
+// ---- 字段名品牌绿与对比度（扩展端成为唯一渲染源）----
 const colorOf = (html) => (html.match(/color:(var\(--[a-z0-9-]+\)|#[0-9a-fA-F]{6})/i) || [])[1];
 
-test('T3 字段名品牌绿：侧栏渲染与烘进完整页分享的外壳同色，且与 worker 分享页同值', async () => {
+test('T3 字段名品牌绿 + 外壳文本显式前景色（深色背景页不白底白字）', async () => {
   const env = makeEnv({});
   const win = await bootPopup(env);
   const payload = { fields: { s: 'x' }, formats: { s: 'rich_text' }, labels: { s: '摘要' } };
   assert.equal(colorOf(win.renderFields(payload)), 'var(--brand-7)', '侧栏字段名 = 品牌绿令牌');
-  assert.equal(colorOf(win.shareFieldsSection(payload)), 'var(--brand-7)', '烘进完整页分享的外壳同色');
-  assert.ok(WORKER_UTIL.includes('color:var(--brand-7)'), 'worker 分享页 renderFieldsSection 同色');
+  const baked = win.shareFieldsSection(payload);
+  assert.match(baked, /id="web-share-fields"[^>]*color:var\(--text-1\)/, '外壳显式设置文本色防深色页反白');
+  assert.match(baked, /color:var\(--brand-7\);font-size:15px[^>]*>摘要</, '分享页外壳字段名 = 品牌绿 15px');
 });
 
-test('T3b 字段名同字号：烘进分享页的外壳与 worker 分享页都是 15px', async () => {
+test('T3b 字段名同字号：烘进分享页的外壳字段名是 15px', async () => {
   const env = makeEnv({});
   const win = await bootPopup(env);
   const baked = win.shareFieldsSection({ fields: { s: 'x' }, formats: { s: 'rich_text' }, labels: { s: '摘要' } });
   assert.match(baked, /font-size:15px[^>]*>摘要</, '外壳字段名 15px');
-  assert.ok(WORKER_UTIL.includes('color:var(--brand-7);font-size:15px'), 'worker 分享页同字号');
 });
 
 // ---- F36：页内锚点链接（大纲 → 原文跳转）----

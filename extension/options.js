@@ -3,15 +3,42 @@ let configCache = null;
 const statusBar = document.getElementById('statusBar');
 const serverUrlInput = document.getElementById('serverUrl');
 
-// 生产分享服务地址（F50）：留空即用默认；与 popup-core.js / background.js 同源字面量（守卫测试盯着）
-const DEFAULT_SERVER_URL = 'https://account.example.com';
 const extractionMethodSelect = document.getElementById('extractionMethod');
 const includeImagesCheckbox = document.getElementById('includeImages'); // 「包含图片」（2026-09-24 从面板抓取卡移入设置页）
 const loginForm = document.getElementById('loginForm');
 const loggedInView = document.getElementById('loggedInView');
-const loginUsername = document.getElementById('loginUsername');
 const loginPassword = document.getElementById('loginPassword');
-const currentUsername = document.getElementById('currentUsername');
+
+function validateServerUrl(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return { ok: true, value: '' };
+  let u;
+  try {
+    u = new URL(trimmed);
+  } catch {
+    return { ok: false, error: '服务器地址格式无效' };
+  }
+  const host = u.hostname.toLowerCase().replace(/\.+$/, '');
+  const isLocalDev = host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
+  if (u.protocol !== 'https:' && !(u.protocol === 'http:' && isLocalDev)) {
+    return { ok: false, error: '服务器地址必须使用 HTTPS（仅本机开发允许 HTTP）' };
+  }
+  return { ok: true, value: u.origin + u.pathname.replace(/\/+$/, '') };
+}
+
+async function revokeServerSession(serverUrl, token) {
+  if (!serverUrl || !token) return;
+  const check = validateServerUrl(serverUrl);
+  if (!check.ok || !check.value) return;
+  try {
+    await fetch(new URL('/api/logout', check.value).href, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + token }
+    });
+  } catch (_) {
+    // 登出网络失败不阻断本地清理
+  }
+}
 
 function showStatus(message, type = '') {
   statusBar.textContent = message;
@@ -21,7 +48,7 @@ function showStatus(message, type = '') {
 
 async function loadConfig() {
   if (configCache) return configCache;
-  configCache = await chrome.storage.local.get(['serverUrl', 'extractionMethod', 'includeImages', 'authToken', 'authUsername']);
+  configCache = await chrome.storage.local.get(['serverUrl', 'extractionMethod', 'includeImages', 'authToken']);
   return configCache;
 }
 
@@ -29,7 +56,6 @@ function renderAuthUI() {
   const loggedIn = !!(configCache && configCache.authToken);
   loginForm.classList.toggle('hide', loggedIn);
   loggedInView.classList.toggle('hide', !loggedIn);
-  if (loggedIn) currentUsername.textContent = configCache.authUsername || '';
 }
 
 document.addEventListener('DOMContentLoaded', async () => {
@@ -106,45 +132,49 @@ includeImagesCheckbox.addEventListener('change', async () => {
 });
 
 document.getElementById('saveConfig').addEventListener('click', async () => {
-  const serverUrl = serverUrlInput.value.trim();
-  // F50：留空 = 使用默认服务器（不再要求必填）；填了就必须是合法 URL
-  if (serverUrl) {
-    try { new URL(serverUrl); } catch { showStatus('服务器地址格式无效', 'error'); return; }
-  }
+  const check = validateServerUrl(serverUrlInput.value);
+  if (!check.ok) { showStatus(check.error, 'error'); return; }
+  const serverUrl = check.value;
   await chrome.storage.local.set({ serverUrl });
   configCache = null; configCache = await loadConfig();
-  showStatus(serverUrl ? '设置已保存' : '已清除自定义服务器地址（登录与分享上传前请填写自己部署的服务域名）', 'success');
+  updatePrivacyPolicyLink();
+  showStatus(serverUrl ? '设置已保存' : '已清除服务器地址（登录与分享上传前请填写自己部署的服务域名）', 'success');
 });
 
 document.getElementById('loginBtn').addEventListener('click', async () => {
-  // F50：未配置/未保存也回退默认服务器（首次使用不必先理解「服务器地址」是什么）
-  const serverUrl = (configCache && configCache.serverUrl) || serverUrlInput.value.trim() || DEFAULT_SERVER_URL;
+  const rawUrl = serverUrlInput.value.trim() || (configCache && configCache.serverUrl) || '';
+  if (!rawUrl) { showStatus('请先填写分享服务地址', 'error'); return; }
+  const check = validateServerUrl(rawUrl);
+  if (!check.ok) { showStatus(check.error, 'error'); return; }
+  const serverUrl = check.value;
+  const password = loginPassword.value;
+  if (!password) { showStatus('请输入管理员密码', 'error'); return; }
   try {
     const res = await fetch(new URL('/api/login', serverUrl).href, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username: loginUsername.value.trim(), password: loginPassword.value }),
+      body: JSON.stringify({ password, mode: 'token' }),
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) { showStatus(data.error || '登录失败', 'error'); return; }
-    if (data.role === 'admin') { showStatus('管理员账户请在网页 /admin 管理，不能使用扩展', 'error'); return; }
-    await chrome.storage.local.set({ authToken: data.token, authUsername: data.username });
+    if (!data.token) { showStatus('登录失败：未返回有效令牌', 'error'); return; }
+    await chrome.storage.local.set({ serverUrl, authToken: data.token });
+    await chrome.storage.local.remove(['authUsername']);
+    loginPassword.value = '';
+    serverUrlInput.value = serverUrl;
     configCache = null; configCache = await loadConfig();
     renderAuthUI();
+    updatePrivacyPolicyLink();
     showStatus('登录成功', 'success');
   } catch (e) { showStatus('登录失败: ' + e.message, 'error'); }
 });
 
 document.getElementById('logoutBtn').addEventListener('click', async () => {
+  const cfg = configCache || await loadConfig();
+  await revokeServerSession(cfg.serverUrl, cfg.authToken);
   await chrome.storage.local.remove(['authToken', 'authUsername']);
   configCache = null; configCache = await loadConfig();
   renderAuthUI();
   showStatus('已退出登录', 'success');
-});
-
-document.getElementById('registerBtn').addEventListener('click', () => {
-  const serverUrl = ((configCache && configCache.serverUrl) || serverUrlInput.value.trim()).replace(/\/$/, '');
-  if (!serverUrl) { showStatus('请先填写服务器地址', 'error'); return; }
-  chrome.tabs.create({ url: serverUrl + '/register' });
 });
 
 // ---- F29：AI 字段编辑器 + LLM 连接——本地存储（不同步 worker）----
@@ -733,10 +763,10 @@ async function testLlm() {
 document.getElementById("llmTestBtn").addEventListener("click", testLlm);
 
 // ---- 数据与隐私（F46）----
-// 隐私政策链接跟随已保存的服务器地址（自建实例自带政策页），未配置时用生产地址（F50）。
+// 隐私政策链接跟随已保存的自建服务器地址；未配置服务器地址时隐藏链接。
 function privacyPolicyUrl() {
-  const base = ((configCache && configCache.serverUrl) || DEFAULT_SERVER_URL).replace(/\/+$/, '');
-  return base + '/privacy';
+  const base = String((configCache && configCache.serverUrl) || '').trim().replace(/\/+$/, '');
+  return base ? base + '/privacy' : '';
 }
 // DOM 引用在脚本加载时就取好（与文件其余部分一致）：DOMContentLoaded 处理器是 async，
 // 若在 await 之后再调 document.getElementById，页面/测试 DOM 已销毁时会抛
@@ -744,17 +774,30 @@ function privacyPolicyUrl() {
 const privacyPolicyLinkEl = document.getElementById('privacyPolicyLink');
 const clearLocalDataBtn = document.getElementById('clearLocalData');
 const privacyStatusEl = document.getElementById('privacyStatus');
-function initPrivacySection() {
+function updatePrivacyPolicyLink() {
   const link = privacyPolicyLinkEl;
-  if (link) link.href = privacyPolicyUrl();
+  if (!link) return;
+  const href = privacyPolicyUrl();
+  if (href) {
+    link.href = href;
+    link.hidden = false;
+  } else {
+    link.href = '#';
+    link.hidden = true;
+  }
+}
+function initPrivacySection() {
+  updatePrivacyPolicyLink();
   const clearBtn = clearLocalDataBtn;
   const statusEl = privacyStatusEl;
   if (clearBtn) {
     clearBtn.addEventListener('click', async () => {
-      // 只清凭据与 AI 配置（服务器地址/抓取偏好属设置，保留）；卸载扩展会清掉全部本机数据
+      // 只清凭据与 AI 配置（服务器地址/抓取偏好属设置，保留）；先尝试通知服务端撤销会话
       try {
+        const cfg = configCache || await loadConfig();
+        await revokeServerSession(cfg.serverUrl, cfg.authToken);
         await chrome.storage.local.remove(['authToken', 'authUsername', 'llm', 'llmCapabilities', 'llmModelsDevCache']);
-        configCache = { ...(configCache || {}), authToken: undefined, authUsername: undefined };
+        configCache = { ...(configCache || {}), authToken: undefined };
         if (typeof renderAuthUI === 'function') renderAuthUI();
         await loadLlm();
         if (statusEl) statusEl.textContent = '已清除本机登录状态与 AI 配置';
