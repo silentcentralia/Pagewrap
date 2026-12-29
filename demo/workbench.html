@@ -1,0 +1,527 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Pagewrap · Interactive Demo</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --chrome-h: 42px;
+      --bg: #eef2ef;
+      --chrome-bg: #f6f8f6;
+      --surface: #ffffff;
+      --surface-2: #eef2ef;
+      --text-1: #1a211d;
+      --text-2: #4e5952;
+      --text-3: #76827a;
+      --border: #dce3de;
+      --border-strong: #c5cfc8;
+      --brand: #176b4b;
+      --brand-soft: #e6f4ec;
+      --brand-ink: #ffffff;
+      --shadow-modal: 0 24px 64px rgba(10, 20, 14, 0.28);
+    }
+    html[data-theme="dark"] {
+      color-scheme: dark;
+      --bg: #0f1311;
+      --chrome-bg: #171c19;
+      --surface: #1b211e;
+      --surface-2: #242c27;
+      --text-1: #ecf2ee;
+      --text-2: #b2beb6;
+      --text-3: #7d8a82;
+      --border: #2a342e;
+      --border-strong: #3b4840;
+      --brand: #6bc797;
+      --brand-soft: #1d3428;
+      --brand-ink: #10281b;
+      --shadow-modal: 0 28px 72px rgba(0, 0, 0, 0.6);
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--text-1);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    body.resizing iframe { pointer-events: none; }
+
+    .browser-shell {
+      display: flex;
+      flex-direction: column;
+      width: 100%;
+      height: 100%;
+      background: var(--surface);
+    }
+
+    /* 极简统一模拟浏览器顶栏 */
+    .browser-chrome {
+      flex: 0 0 auto;
+      height: var(--chrome-h);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 0 12px;
+      background: var(--chrome-bg);
+      border-bottom: 1px solid var(--border);
+      user-select: none;
+    }
+    .chrome-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+      flex: 1 1 auto;
+    }
+    .traffic-lights {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .tl {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--border-strong);
+      opacity: 0.75;
+    }
+    .tl.r { background: #ff5f57; opacity: 0.85; }
+    .tl.y { background: #febc2e; opacity: 0.85; }
+    .tl.g { background: #28c840; opacity: 0.85; }
+
+    .address-bar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      flex: 1 1 auto;
+      max-width: 560px;
+      height: 27px;
+      padding: 0 10px;
+      border-radius: 7px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--text-2);
+      font-size: 12px;
+    }
+    .address-lock {
+      flex-shrink: 0;
+      color: var(--brand);
+      display: inline-flex;
+    }
+    .address-text {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11.5px;
+    }
+
+    .chrome-right {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-shrink: 0;
+    }
+
+    .mobile-switch {
+      display: none;
+      align-items: center;
+      padding: 2px;
+      border-radius: 7px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+    }
+    .mobile-tab {
+      border: none;
+      background: transparent;
+      color: var(--text-2);
+      font-size: 11.5px;
+      font-weight: 500;
+      font-family: inherit;
+      padding: 3px 9px;
+      border-radius: 5px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .mobile-tab.active {
+      background: var(--surface);
+      color: var(--brand);
+      font-weight: 600;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+    }
+
+    .chrome-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      height: 27px;
+      padding: 0 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text-2);
+      font-size: 11.5px;
+      font-weight: 500;
+      font-family: inherit;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+    }
+    .chrome-btn:hover {
+      background: var(--surface-2);
+      color: var(--text-1);
+      border-color: var(--border-strong);
+    }
+    .chrome-btn.icon-only {
+      width: 27px;
+      padding: 0;
+      font-size: 13px;
+    }
+
+    .quick-wrap {
+      position: relative;
+      display: inline-flex;
+    }
+    .quick-menu {
+      position: absolute;
+      top: calc(100% + 6px);
+      right: 0;
+      min-width: 224px;
+      padding: 5px;
+      border-radius: 10px;
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.18);
+      z-index: 80;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .quick-menu[hidden] { display: none; }
+    .quick-menu-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      width: 100%;
+      padding: 7px 10px;
+      border: none;
+      border-radius: 7px;
+      background: transparent;
+      color: var(--text-1);
+      font-size: 12px;
+      font-family: inherit;
+      text-align: left;
+      cursor: pointer;
+    }
+    .quick-menu-item:hover {
+      background: var(--surface-2);
+    }
+    .qm-tag {
+      flex-shrink: 0;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: var(--brand-soft);
+      color: var(--brand);
+      font-size: 10.5px;
+      font-weight: 600;
+    }
+
+    /* 左右工作台主舞台 */
+    .workbench-stage {
+      flex: 1 1 auto;
+      min-height: 0;
+      display: flex;
+      width: 100%;
+      position: relative;
+    }
+    .article-pane {
+      flex: 1 1 auto;
+      min-width: 0;
+      height: 100%;
+      position: relative;
+      background: var(--bg);
+    }
+    .splitter {
+      flex: 0 0 5px;
+      cursor: col-resize;
+      background: var(--border);
+      transition: background 0.15s ease;
+    }
+    .splitter:hover, body.resizing .splitter {
+      background: var(--brand);
+    }
+    .sidepanel-pane {
+      flex: 0 0 auto;
+      width: 392px;
+      min-width: 300px;
+      max-width: 540px;
+      height: 100%;
+      background: var(--surface);
+    }
+    .pane-frame {
+      display: block;
+      width: 100%;
+      height: 100%;
+      border: none;
+      background: transparent;
+    }
+
+    /* 窄容器自适应（适配博客正文栏 iframe） */
+    @media (max-width: 859px) {
+      .traffic-lights, .address-bar { display: none; }
+      .mobile-switch { display: inline-flex; }
+      .splitter { display: none; }
+      .article-pane, .sidepanel-pane {
+        position: absolute;
+        inset: 0;
+        width: 100% !important;
+        max-width: none !important;
+        min-width: 0 !important;
+      }
+      body[data-mobile-view="article"] .sidepanel-pane { display: none; }
+      body[data-mobile-view="panel"] .article-pane { display: none; }
+    }
+
+    /* 全屏模态浮层（承载设置 / 我的剪辑 / 分享成品页 / 导出预览） */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 200;
+      background: rgba(12, 18, 14, 0.56);
+      backdrop-filter: blur(2px);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 18px;
+    }
+    .modal-backdrop[hidden] { display: none; }
+    .modal-card {
+      width: min(1040px, 95vw);
+      height: min(88vh, 800px);
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: 13px;
+      box-shadow: var(--shadow-modal);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    @media (max-width: 640px) {
+      .modal-backdrop { padding: 8px; }
+      .modal-card { width: 100%; height: 94vh; border-radius: 10px; }
+    }
+    .modal-header {
+      flex: 0 0 auto;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 14px;
+      background: var(--chrome-bg);
+      border-bottom: 1px solid var(--border);
+    }
+    .modal-heading {
+      min-width: 0;
+      flex: 1 1 auto;
+    }
+    .modal-title {
+      font-size: 13.5px;
+      font-weight: 700;
+      color: var(--text-1);
+      line-height: 1.3;
+    }
+    .modal-sub {
+      font-size: 11.5px;
+      color: var(--text-3);
+      margin-top: 2px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .modal-controls {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .modal-toolbar {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .modal-btn {
+      height: 28px;
+      padding: 0 10px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text-2);
+      font-size: 12px;
+      font-weight: 500;
+      font-family: inherit;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .modal-btn:hover {
+      background: var(--surface-2);
+      color: var(--text-1);
+    }
+    .modal-btn.seg.active {
+      background: var(--brand-soft);
+      color: var(--brand);
+      border-color: transparent;
+      font-weight: 600;
+    }
+    .modal-btn.primary {
+      background: var(--brand);
+      color: var(--brand-ink);
+      border-color: transparent;
+      font-weight: 600;
+    }
+    .modal-btn.primary:hover { opacity: 0.92; }
+    .modal-close {
+      width: 28px;
+      height: 28px;
+      border-radius: 7px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-2);
+      font-size: 15px;
+      cursor: pointer;
+      display: inline-grid;
+      place-items: center;
+    }
+    .modal-close:hover {
+      background: var(--surface-2);
+      color: var(--text-1);
+    }
+    .modal-body {
+      flex: 1 1 auto;
+      min-height: 0;
+      position: relative;
+      background: var(--surface);
+    }
+    .modal-iframe {
+      display: block;
+      width: 100%;
+      height: 100%;
+      border: none;
+      background: var(--surface);
+    }
+    .artifact-wrap {
+      width: 100%;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+    }
+    .artifact-code {
+      width: 100%;
+      height: 100%;
+      overflow: auto;
+      margin: 0;
+      padding: 16px 18px;
+      background: var(--bg);
+      color: var(--text-1);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12px;
+      line-height: 1.6;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .demo-toast {
+      position: fixed;
+      left: 50%;
+      bottom: 18px;
+      transform: translateX(-50%) translateY(12px);
+      padding: 7px 14px;
+      border-radius: 999px;
+      background: rgba(20, 28, 24, 0.92);
+      color: #f4f8f5;
+      font-size: 12px;
+      font-weight: 500;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.18s ease, transform 0.18s ease;
+      z-index: 300;
+      white-space: nowrap;
+    }
+    .demo-toast.show {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
+    }
+  </style>
+</head>
+<body data-mobile-view="panel">
+  <div class="browser-shell">
+    <div class="browser-chrome">
+      <div class="chrome-left">
+        <span class="traffic-lights" aria-hidden="true">
+          <span class="tl r"></span><span class="tl y"></span><span class="tl g"></span>
+        </span>
+        <div class="mobile-switch" role="tablist" aria-label="视图切换">
+          <button id="mobileTabArticle" type="button" class="mobile-tab">原网页</button>
+          <button id="mobileTabPanel" type="button" class="mobile-tab active">Pagewrap 侧栏</button>
+        </div>
+        <div class="address-bar" title="模拟双语演示网页地址">
+          <span class="address-lock" aria-hidden="true">
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+          </span>
+          <span class="address-text">https://guide.pagewrap.app/getting-started</span>
+        </div>
+      </div>
+
+      <div class="chrome-right">
+        <div class="quick-wrap">
+          <button id="quickAskBtn" type="button" class="chrome-btn" aria-haspopup="menu" aria-expanded="false" title="一键发送示例问题到右侧网页问答">示例提问 ▾</button>
+          <div id="quickAskMenu" class="quick-menu" role="menu" hidden></div>
+        </div>
+        <button id="themeBtn" type="button" class="chrome-btn icon-only" title="切换深色模式" aria-label="切换深色模式">☾</button>
+        <button id="resetBtn" type="button" class="chrome-btn icon-only" title="重置演示状态" aria-label="重置演示状态">↺</button>
+        <button id="fullscreenBtn" type="button" class="chrome-btn icon-only" title="全屏体验" aria-label="全屏体验">⤢</button>
+      </div>
+    </div>
+
+    <div class="workbench-stage">
+      <div class="article-pane" id="articlePane">
+        <iframe id="articleFrame" class="pane-frame" title="模拟双语演示网页"></iframe>
+      </div>
+      <div class="splitter" id="splitter" title="拖拽调整侧栏宽度" aria-hidden="true"></div>
+      <div class="sidepanel-pane" id="sidepanelPane">
+        <iframe id="sidepanelFrame" class="pane-frame" title="Pagewrap 扩展侧栏"></iframe>
+      </div>
+    </div>
+  </div>
+
+  <div id="demoModal" class="modal-backdrop" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+      <div class="modal-header">
+        <div class="modal-heading">
+          <div id="modalTitle" class="modal-title"></div>
+          <div id="modalSub" class="modal-sub" hidden></div>
+        </div>
+        <div class="modal-controls">
+          <div id="modalToolbar" class="modal-toolbar"></div>
+          <button id="modalCloseBtn" type="button" class="modal-close" aria-label="关闭">✕</button>
+        </div>
+      </div>
+      <div id="modalBody" class="modal-body"></div>
+    </div>
+  </div>
+
+  <div id="demoToast" class="demo-toast" role="status" aria-live="polite"></div>
+
+  <!--__PW_DEMO_PAYLOAD__-->
+  <!--__PW_DEMO_SCRIPT__-->
+</body>
+</html>

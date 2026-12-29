@@ -2,16 +2,16 @@
 
 English | [简体中文](README.zh-CN.md)
 
-A browser extension and self-hosted Cloudflare Worker toolkit for capturing, summarizing, questioning, offline-exporting, and sharing web pages (including bilingual pages translated with Immersive Translate).
+A browser extension and self-hosted Cloudflare Worker toolkit for capturing, summarizing, questioning, offline-exporting, and sharing web pages (including bilingual translated pages).
 
 ## Features
 
 - **Two Capture Modes**
-  - **Full Page**: Powered by **on-demand `single-file-core`** (`chrome.scripting.executeScript`), loaded only when you click **Full Page** (zero background overhead during normal browsing). Embeds stylesheets, fonts, Shadow DOM (including Immersive Translate), frames, and uncompressed images into a single self-contained HTML file with lossless trimming (unused CSS/fonts/alternative media removal & duplicate image CSS-variable deduplication).
+  - **Full Page**: Powered by **on-demand `single-file-core`** (`chrome.scripting.executeScript`), loaded only when you click **Full Page** (zero background overhead during normal browsing). Embeds stylesheets, fonts, Shadow DOM (including bilingual translation overlays), frames, and uncompressed images into a single self-contained HTML file with lossless trimming (unused CSS/fonts/alternative media removal & duplicate image CSS-variable deduplication).
   - **Main Content**: Extracts the clean article body via Mozilla Readability (with a built-in fallback extractor in Settings) and preserves original remote image URLs.
 - **Share & Offline Export (`Share ▾`)**
   - **Generate Link**: Uploads the captured HTML to your self-hosted Cloudflare Worker (`POST /api/upload`, up to **50 MB**) and returns a public short link.
-  - **Export File (100% Local & Offline)**: Works with **zero server configuration or login** — exports **Full Page** captures as a single `.html` file and **Main Content** captures as a clean `.md` file (YAML frontmatter + GFM tables/code blocks + Immersive Translate bilingual line breaks).
+  - **Export File (100% Local & Offline)**: Works with **zero server configuration or login** — exports **Full Page** captures as a single `.html` file and **Main Content** captures as a clean `.md` file (YAML frontmatter + GFM tables/code blocks + bilingual paragraph line breaks).
 - **AI Summary & Non-Intrusive Embedding**
   - Calls your own OpenAI-compatible API directly from the extension (multi-provider presets, `/models` & `models.dev` catalog support; API keys stay strictly local in `chrome.storage.local`).
   - Both online sharing and local export embed **only the AI Summary** (configurable via **Embed AI summary when sharing and exporting** in Settings, enabled by default).

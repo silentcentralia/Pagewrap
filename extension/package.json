@@ -6,6 +6,7 @@
   "private": true,
   "scripts": {
     "build": "node build.js",
+    "build:demo": "node ../demo/build-demo.js",
     "build:chrome": "node build.js chrome",
     "build:firefox": "node build.js firefox",
     "build:edge": "node build.js edge",
