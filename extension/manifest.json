@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "网页分享助手",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "一键抓取网页内容（含沉浸式翻译双语内容），支持 AI 总结、在线分享与离线导出",
   "minimum_chrome_version": "114",
   "content_security_policy": {
