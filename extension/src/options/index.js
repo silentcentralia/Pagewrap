@@ -145,7 +145,7 @@ export function initOptionsPage(doc = document, win = window) {
   }
 
   function initAboutSection() {
-    let ver = '2.0.0-alpha.1';
+    let ver = '2.0.0';
     try {
       const m = chrome && chrome.runtime && typeof chrome.runtime.getManifest === 'function' ? chrome.runtime.getManifest() : null;
       if (m && m.version) ver = m.version;

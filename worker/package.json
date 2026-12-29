@@ -1,6 +1,6 @@
 {
   "name": "web-share-worker",
-  "version": "2.0.0-alpha.1",
+  "version": "2.0.0",
   "type": "module",
   "description": "Cloudflare Worker for single-user web page sharing system",
   "main": "src/worker.js",
