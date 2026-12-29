@@ -1,16 +1,24 @@
 {
   "name": "web-share-extension",
-  "version": "1.2.0",
-  "description": "网页分享助手浏览器扩展 - 支持 Chrome 和 Firefox",
+  "version": "2.0.0-alpha.1",
+  "type": "module",
+  "description": "Pagewrap 网页分享助手浏览器扩展 - 支持 Chrome、Edge 和 Firefox",
   "private": true,
   "scripts": {
     "build": "node build.js",
     "build:chrome": "node build.js chrome",
     "build:firefox": "node build.js firefox",
+    "build:edge": "node build.js edge",
+    "pack": "node build.js pack",
+    "check": "node build.js check",
     "test": "node --test test/*.test.mjs"
   },
   "devDependencies": {
     "dompurify": "^3.4.14",
-    "jsdom": "^22.1.0"
+    "esbuild": "^0.28.2",
+    "jsdom": "^22.1.0",
+    "single-file-core": "^1.37.0",
+    "turndown": "^7.2.5",
+    "turndown-plugin-gfm": "^1.0.2"
   }
 }

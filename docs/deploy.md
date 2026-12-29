@@ -1,306 +1,166 @@
-# 部署指南
+# 部署指南（v2 单人自托管架构）
+
+> 如果你只使用扩展的**本地抓取、离线导出（HTML / Markdown）、AI 总结与网页问答**，完全不需要部署后端，直接跳过第二节看第三节即可。
 
 ## 一、准备工作
 
-### 1.1 需要的账号
+- [Cloudflare 账号](https://dash.cloudflare.com/sign-up)（免费额度即可满足个人使用）
+- 自定义域名（托管在 Cloudflare，用于配置独立的账户域与内容域）
+- Node.js 18+ 与 npm
+- Chrome / Edge 114+ 或 Firefox 142+
 
-- [Cloudflare 账号](https://dash.cloudflare.com/sign-up)（免费）
-- 域名（可选，可使用 Cloudflare 提供的免费子域名）
+## 二、部署 Cloudflare Worker（在线分享后端）
 
-### 1.2 需要的工具
+v2 Worker 采用**单人自托管、fail-closed 安全架构**：不再提供公开开放模式、多用户注册与管理后台，必须同时配置 `R2`、`D1` 和 `ADMIN_PASSWORD` 才启用认证与写接口（缺任一项返回 `503`）。
 
-- Node.js 18+
-- npm 或 pnpm
-- Chrome 或 Edge 浏览器
-
-## 二、部署 Cloudflare Worker
-
-### 步骤 1：安装 Wrangler CLI
+### 步骤 1：安装依赖并登录 Wrangler
 
 ```bash
 cd worker
 npm install
+npx wrangler login
 ```
 
-### 步骤 2：登录 Cloudflare
+### 步骤 2：创建 R2 存储桶与 D1 数据库
 
 ```bash
-wrangler login
+# 1. 创建 R2 存储桶
+npx wrangler r2 bucket create web-share-storage
+
+# 2. 创建 D1 数据库（记录输出的 database_id）
+npx wrangler d1 create web-share-db
 ```
 
-这会打开浏览器让你授权。
+### 步骤 3：配置 `worker/wrangler.toml`
 
-### 步骤 3：创建 R2 存储桶
-
-```bash
-wrangler r2 bucket create web-share-storage
-```
-
-如果提示 bucket 已存在，说明之前创建过，可以继续使用。
-
-### 步骤 4：获取 Account ID
-
-在 Cloudflare Dashboard 右侧可以看到你的 Account ID，复制它。
-
-编辑 `wrangler.toml`，添加你的 account_id：
+编辑 `worker/wrangler.toml`，替换为你的 `account_id`、`database_id` 以及两个独立的自定义域名：
 
 ```toml
 name = "web-share"
 main = "src/worker.js"
 compatibility_date = "2024-01-01"
-account_id = "你的-account-id"  # 替换这里
+account_id = "你的-account-id"
+
+# 账户域：/app、/login、/privacy、/api/*（Cookie 与管理接口所在域）
+[[routes]]
+pattern = "account.yourdomain.com"
+custom_domain = true
+
+# 内容域：只服务公开分享页 /{shortId}、/privacy、/robots.txt（与账户域彻底隔离、互不跳转）
+[[routes]]
+pattern = "share.yourdomain.com"
+custom_domain = true
 
 [[r2_buckets]]
 binding = "SHARE_BUCKET"
 bucket_name = "web-share-storage"
-```
-
-### 步骤 5：本地测试
-
-```bash
-wrangler dev
-```
-
-会启动本地开发服务器，访问 `http://localhost:8787` 测试。
-
-### 步骤 6：部署
-
-```bash
-wrangler deploy
-```
-
-部署成功后，你会获得一个 URL，如：
-```
-https://web-share.your-subdomain.workers.dev
-```
-
-### 步骤 7：配置自定义域名（可选）
-
-如果你有自己的域名托管在 Cloudflare：
-
-**两个域**（F43 起）：账户域（`/app`、`/admin`、`/api`、登录）与**内容域**（分享页与资产）。用户上传/抓取的 HTML 只在内容域渲染，与账户 token 所在的 localStorage 不同源。仓库默认：账户域 `account.example.com`、内容域 `share.example.com`（分享链接短、像品牌域名）。
-
-方法一：在 wrangler.toml 中配置（仓库已内置这两条 + `CONTENT_HOST` 变量，改成自己的域名即可）
-```toml
-[[routes]]
-pattern = "account.yourdomain.com"  # 账户域
-custom_domain = true
-
-[[routes]]
-pattern = "share.yourdomain.com"    # 内容域
-custom_domain = true
 
 [vars]
-CONTENT_HOST = "share.yourdomain.com"    # 必须与内容域一致；留空/不配 = 不隔离
-ACCOUNT_HOST = "account.yourdomain.com"  # 内容域上访问 /app 等页面时 302 回来用
-```
+ACCOUNT_HOST = "account.yourdomain.com"
+CONTENT_HOST = "share.yourdomain.com"
 
-方法二：在 Cloudflare Dashboard 中配置
-1. 进入 Workers & Pages
-2. 选择你的 Worker
-3. 点击 "Settings" → "Domains & Routes"
-4. 添加自定义域名（两个都要加）
-
-> **本地开发注意**：`wrangler dev` 会把 `request.url` 重写成**第一条 custom domain 路由**（实测无论请求 Host 是什么，hostname 恒为该路由，协议为 `http:`）。故本地无法用 Host 头模拟两个域，且隔离在本地不生效（`http:` 即判为非生产，见 `util.isLocalRequest`）；想本地验证内容域，需临时注释 `[[routes]]` 并用 `--local-protocol https`，再用 `curl -k -H "Host: share.yourdomain.com"`。
-
-### 步骤 8：配置 D1 数据库（多用户模式，可选）
-
-多用户模式需要 D1 数据库存储 users/sessions/shares/user_settings/login_attempts 五张表。**不配置 admin 凭据时 Worker 保持开放模式（无需登录，与旧版行为一致）**，可跳过本步骤。
-
-#### 8.1 创建 D1 数据库
-
-```bash
-cd worker
-wrangler d1 create web-share-db
-```
-
-命令输出类似：
-
-```
-✅ Successfully created DB 'web-share-db'
 [[d1_databases]]
 binding = "DB"
 database_name = "web-share-db"
-database_id = "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+database_id = "步骤2生成的-database-id"
 ```
 
-把输出的 `database_id` 回填到 `wrangler.toml` 的 `[[d1_databases]]` 块（仓库里现为本地开发占位值，非生产 ID）。
+> **为什么必须双域隔离？** 分享页承载第三方网页 HTML，放在独立内容域并强制 `Content-Security-Policy: script-src 'none'`，即使浏览器存在未知解析差异也与账户域 Cookie 完全隔离。生产环境下两域严格隔离且**互不 302 跳转**（跨域访问无关路径一律返回 `404`）。
 
-#### 8.2 执行 schema 建表
+### 步骤 4：初始化 D1 表结构
+
+v2 D1 仅需 3 张表（`sessions`、`shares`、`login_attempts`）：
 
 ```bash
-# 生产（远程）：
-wrangler d1 execute web-share-db --remote --file=schema.sql
+# 生产远程库
+npx wrangler d1 execute web-share-db --remote --file=schema.sql
 
-# 本地开发（miniflare 模拟，不触达真实资源）：
-wrangler d1 execute web-share-db --local --file=schema.sql
+# 本地开发库（miniflare）
+npx wrangler d1 execute web-share-db --local --file=schema.sql
 ```
 
-验证表已创建：
+### 步骤 5：设置管理员密码并部署
+
+密码通过 Wrangler Secret 存储，**绝不写入 `wrangler.toml`**：
 
 ```bash
-wrangler d1 execute web-share-db --remote --command="SELECT name FROM sqlite_master WHERE type='table' ORDER BY name;"
-# 应看到 users、sessions、shares、user_settings、login_attempts 五张表
+# 生产部署
+npx wrangler secret put ADMIN_PASSWORD
+npx wrangler deploy
 ```
 
-#### 8.2.1 既有库迁移（仅旧库需要）
+> 轮换密码提示：随时重新运行 `npx wrangler secret put ADMIN_PASSWORD` 更换密码后，由于每个会话都绑定了 `pwd_epoch`（当前密码派生指纹），所有旧会话会立即失效。
 
-`schema.sql` 全部用 `CREATE TABLE IF NOT EXISTS`，只会补**缺失的表**，不会给已存在的表补列。若生产库是 F26 之前建的，`shares` 表缺新增列，按缺失情况补（补已存在的列会报 duplicate column，忽略即可；**全新库跳过本小节**）：
+### 本地开发
+
+创建 `worker/.dev.vars`（已加入 `.gitignore`，不会入库）：
+
+```env
+ADMIN_PASSWORD=your-dev-password
+DEV_MODE=true
+```
+
+然后运行：
 
 ```bash
-# 查当前 shares 表的列
-wrangler d1 execute web-share-db --remote --command="SELECT name FROM pragma_table_info('shares');"
-
-# 缺哪列补哪列（P2 起加 summary/summary_json，F26 起加 meta）
-wrangler d1 execute web-share-db --remote --command="ALTER TABLE shares ADD COLUMN summary TEXT;"
-wrangler d1 execute web-share-db --remote --command="ALTER TABLE shares ADD COLUMN summary_json TEXT;"
-wrangler d1 execute web-share-db --remote --command="ALTER TABLE shares ADD COLUMN meta TEXT;"
+npx wrangler dev
 ```
 
-#### 8.3 配置 admin 凭据
+本地开发模式（`localhost` / `127.0.0.1` 或显式 `DEV_MODE=true`）允许单域访问所有路径，且分享页依然强制开启 `script-src 'none'` CSP。
 
-`wrangler.toml` 的 `[vars]` 已包含 `ADMIN_USERNAME = "admin"`（明文配置即可，不是机密）。
+## 三、构建并加载浏览器扩展
 
-admin 密码是机密，必须用 secret 配置，**不要写进 wrangler.toml**：
+### 步骤 1：构建扩展
 
-```bash
-# 生产：
-wrangler secret put ADMIN_PASSWORD
-
-# 本地开发：创建 worker/.dev.vars（已在 .gitignore 中，不会入库）
-echo 'ADMIN_PASSWORD=你的密码' > worker/.dev.vars
-```
-
-#### 8.4 模式判定
-
-Worker 启动时按以下规则判定运行模式（`worker/src/auth.js` 的 `isMultiUserEnabled`）：
-
-| env.DB | ADMIN_USERNAME | ADMIN_PASSWORD | 模式 |
-|--------|----------------|----------------|------|
-| ✔ | ✔ | ✔ | 多用户模式（需登录） |
-| 任一缺失 | — | — | 开放模式（无需登录） |
-
-## 三、安装浏览器扩展
-
-### 步骤 1：生成 PNG 图标
-
-Chrome 扩展需要 PNG 格式的图标。
-
-**方法一：使用在线工具**
-访问 [CloudConvert](https://cloudconvert.com/svg-to-png) 或类似服务，将 SVG 转换为 PNG。
-
-**方法二：使用 ImageMagick（需要安装）**
-```bash
-# macOS 安装 ImageMagick
-brew install imagemagick
-
-# 转换图标
-cd extension/icons
-convert icon16.svg icon16.png
-convert icon48.svg icon48.png
-convert icon128.svg icon128.png
-```
-
-**方法三：使用 Node.js 脚本**
 ```bash
 cd extension
-npm install sharp
-node generate-icons.js
+npm install
+npm run build
 ```
 
-### 步骤 2：加载扩展
+会在 `extension/dist/` 下产出：
+- `extension/dist/chrome/`
+- `extension/dist/edge/`
+- `extension/dist/firefox/`
 
-1. 打开 Chrome 扩展管理页面：`chrome://extensions/`
-2. 开启右上角的"开发者模式"
-3. 点击"加载已解压的扩展程序"
-4. 选择 `extension` 目录
+如需生成上传 zip 包，运行 `npm run pack`。
 
-### 步骤 3：配置服务器与账户
+### 步骤 2：加载到浏览器
 
-1. 点击扩展图标打开侧栏（Chrome 点图标即开侧栏；Firefox 同理），点「设置」进入扩展设置页（options）
-2. 在**服务器设置**输入你的 Worker URL；多用户模式下用批准的账户登录
-3. 配好的服务器地址存 `chrome.storage.local`，抓取/保存时自动带 `Authorization: Bearer <token>` 头
+**Chrome / Edge (114+)**：
+1. 打开 `chrome://extensions/`（或 `edge://extensions/`）。
+2. 开启 **开发者模式** → **加载已解压的扩展程序** → 选择 `extension/dist/chrome`（或 `dist/edge`）。
+3. 固定扩展到工具栏，点击图标打开侧栏。
 
-## 四、使用方法
+**Firefox (142+)**：
+1. 打开 `about:debugging#/runtime/this-firefox`。
+2. 点击 **临时载入附加组件…** → 选择 `extension/dist/firefox/manifest.json`。
+3. 点击工具栏图标或按 `Alt+Shift+W` 切换侧栏。
 
-### 4.1 基本使用
+### 步骤 3：配置扩展
 
-1. 打开要分享的网页
-2. 点击扩展图标（打开常驻侧栏）
-3. 在「网页抓取」卡片选抓取方式（完整页面 / 主要内容 / 选中内容）并点击；抓取完预览直接在该卡片下方显示（卡片可点标题栏折叠）
-4. 抓取后可选「生成摘要」（需先在设置页配置 LLM），再点「保存并生成链接」
+打开侧栏 → 点击右上角齿轮进入设置页：
+- **服务器与账户**（仅在线分享需要）：填写账户域地址（如 `https://account.yourdomain.com`，生产强制 HTTPS），输入 `ADMIN_PASSWORD` 登录。
+- **AI 提供商**（可选）：选择主流平台预设或自定义 OpenAI 兼容接口，配置 Model 与 API Key（仅存本机）。
+- **抓取与摘要**：
+  - 选择「主要内容」提取算法（默认 Readability）。
+  - 勾选/关闭 **「分享与导出时嵌入 AI 总结」**（默认开启）。
+  - 自定义摘要字段与提示词。
 
-### 4.2 配合沉浸式翻译
+## 四、使用流程
 
-1. 先使用沉浸式翻译插件翻译页面
-2. 等待翻译完成（页面显示双语对照）
-3. 点击本扩展，用「**主要内容**」模式抓取——译文会被自动保留进分享页（原「双语对照」快照模式已取消）
-
-### 4.3 右键菜单
-
-- 页面右键 → "分享此页面"
-- 选中文本右键 → "分享选中内容"
+1. 点击工具栏图标打开侧栏，选择 **完整页面** 或 **主要内容** 抓取当前页（完整页面按需注入 SingleFile，原生支持沉浸式翻译双语 Shadow DOM）。
+2. （可选）点击 **生成摘要** 获得 AI 总结，或在底部 **网页问答** 进行本地多轮对话。
+3. 点击顶栏 **分享 ▾**：
+   - **导出文件**：离线保存单 `.html`（完整页面）或 `.md`（主要内容），无需服务器与登录。
+   - **生成链接**：上传至自建 Worker（单文件上限 50 MB，超出自动提示改用导出文件）。
+   - 若开启了嵌入 AI 总结且已生成总结，完整页面 HTML 会在右下/右侧以默认收起的 Declarative Shadow DOM 悬浮抽屉展示 AI 总结，零脚本、零样式破坏。
 
 ## 五、常见问题
 
-### Q: 部署时提示 "Error: Authentication error"
-
-重新登录：
-```bash
-wrangler logout
-wrangler login
-```
-
-### Q: 上传失败，提示 "Network error"
-
-检查 Worker URL 是否正确配置。确保 URL 以 `https://` 开头。
-
-### Q: 无法提取翻译内容
-
-确保：
-1. 页面已使用沉浸式翻译完成翻译
-2. 翻译内容已加载完成
-3. 尝试等待几秒后再抓取
-
-### Q: 图片无法显示 / 未内嵌
-
-- **完整页面**模式会把图片优先内嵌为 data URL（跨域经扩展 `host_permissions` 抓取，失败保留原链接）；若仍显示远程图片，是单张超 25MB、每页超 100 张、抓取失败或未勾选「包含图片」所致。
-- **主要内容**模式若保留远程图片链接，属正常——完整自包含只有「完整页面」模式才做。
-
-### Q: 分享页面打不开
-
-检查：
-1. Worker 是否正常运行
-2. R2 存储桶是否正确绑定
-3. 短链接 ID 是否正确（12 字符）
-
-## 六、成本说明
-
-Cloudflare 免费额度：
-
-| 项目 | 免费限额 |
-|------|---------|
-| Worker 请求数 | 100,000 次/天 |
-| R2 存储 | 10 GB |
-| R2 Class A 操作 | 100 万次/月 |
-| R2 Class B 操作 | 1000 万次/月 |
-
-对于个人使用完全免费。假设：
-- 每天分享 50 个页面（每个 50KB）
-- 每天有 500 次访问
-
-计算：
-- 存储：50 × 50KB × 30天 = 75MB（远小于 10GB）
-- Worker 请求：550 次/天（远小于 10万）
-- R2 操作：完全在免费额度内
-
-## 七、安全建议
-
-1. 不要分享敏感内容（密码、私人信息等）
-2. 定期清理旧的分享（在 Cloudflare Dashboard 中管理 R2）
-3. 如需保护分享，可考虑添加密码功能（需自行开发）
-4. **务必配置内容域**（`CONTENT_HOST` + 第二条 custom domain，见步骤 7）：不配时分享内容与账户界面同源，已登录用户上传的 HTML 里若有可执行脚本，可读走同源 `localStorage` 里的账户 token。配置后分享链接落在内容域，账户界面留在账户域。
-
----
-
-更多问题请查看 [README.md](README.md) 或提交 Issue。
+- **登录后访问 `/app` 与扩展登录是否共享会话？**
+  两者独立签发会话：Web `/login` 走 `HttpOnly; Secure; SameSite=Strict` Cookie，扩展设置页走 Bearer Token，互相独立且均支持单独退出登录。
+- **为什么超过 50 MB 不能生成链接？**
+  单次在线分享上传上限为 50 MB（兼顾 Worker 请求体与移动端打开体验）；超过 50 MB 时可直接选择 **分享 → 导出文件** 将完整 SingleFile HTML 保存到本地（本地抓取安全上限 100 MB）。
+- **部署后访问接口返回 503？**
+  检查 `wrangler.toml` 中是否已正确绑定 `DB`（D1）与 `SHARE_BUCKET`（R2），以及是否已执行 `wrangler secret put ADMIN_PASSWORD`。

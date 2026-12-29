@@ -2,151 +2,144 @@
 
 [English](README.md) | 简体中文
 
-一个基于浏览器扩展与 Cloudflare Worker 的网页快照保存和分享工具。用于将当前浏览的网页（包括经沉浸式翻译处理后的双语页面）保存为可访问的短链接，并支持可选的本地直连 LLM 摘要与网页问答。
+一个基于浏览器扩展与单人自托管 Cloudflare Worker 的网页抓取、AI 总结、本地问答、离线导出与短链接分享工具（原生支持沉浸式翻译双语页面）。
 
 ## 主要功能
 
-- **三种网页抓取模式**
-  - **完整页面**：将页面及其引用的样式、字体、图片尽量内嵌为自包含 HTML，同时去除可执行脚本。
-  - **主要内容**：提取网页正文，默认使用 Mozilla Readability，可在设置页切换为内置提取逻辑，并按需选择是否内嵌图片。
-  - **选中内容**：仅保存当前页面中选中的部分。
-- **AI 摘要**：由扩展直接调用用户自行配置的 OpenAI 兼容接口（API 地址、模型与 Key 仅保存在本地浏览器，不经过分享服务器）。默认提供摘要、要点、大纲三个字段，支持在设置页自定义字段及提示词、在面板中按当前页临时勾选字段；大纲条目支持点击跳转到对应正文位置。
-- **网页问答**：基于已抓取的页面内容进行多轮流式问答，支持新建多个对话；可勾选需要的问答轮次随分享页一并保存。
-- **短链接分享与多用户管理**：后端运行于 Cloudflare Workers + R2（+ 可选 D1）。分享链接可直接公开访问，接收方无需安装扩展或登录。未配置管理员凭据时以开放模式运行；配置 D1 与管理员凭据后启用多用户模式，包含注册审批、管理后台（`/admin`）、登录防爆破、个人剪辑库（`/app`）及分享内容与账户域的独立子域隔离。
+- **两种网页抓取模式**
+  - **完整页面**：基于**按需加载的 `single-file-core`**（通过 `chrome.scripting.executeScript` 仅在点击「完整页面」时注入，日常浏览零额外内存与性能开销）。保留样式、字体、Shadow DOM（含沉浸式翻译双语）、子 iframe 及**原画质无损图片**，并启用无损瘦身（移除未用 CSS/字体/冗余响应式图、CSS 变量去重重复图片、HTML 压缩）。
+  - **主要内容**：默认使用 Mozilla Readability 提取干净正文（可在设置页切换内置提取算法），保留原始远程图片链接。
+- **顶栏「分享 ▾」下拉：在线生成链接 & 离线导出文件**
+  - **生成链接**：上传成品单 HTML 到自建 Cloudflare Worker（`POST /api/upload`，上限 **50 MB**），生成公开短链接。
+  - **导出文件（100% 本地离线）**：**无需配置服务器、无需登录、无需 `downloads` 权限**——「完整页面」导出单个 `.html` 文件，「主要内容」导出干净 `.md` 文件（含 YAML Frontmatter、GFM 表格/代码块与沉浸式翻译双语自动换行）。
+- **AI 总结与无侵入式嵌入**
+  - 扩展直连用户自行配置的 OpenAI 兼容端点（内置多平台预设、`/models` 拉取与 `models.dev` 参考目录，API Key 仅存于本地 `chrome.storage.local`）。
+  - 在线分享与离线导出**仅嵌入 AI 总结**（可在设置页关闭「分享与导出时嵌入 AI 总结」，默认开启）。
+  - **完整页面 HTML** 采用**脱离文档流的 Declarative Shadow DOM（`<template shadowrootmode="open">`）右侧悬浮抽屉**承载 AI 总结：默认收起为右侧小标签，纯 CSS 开关与遮罩，零 JavaScript、零样式污染，完美兼容内容域 `script-src 'none'` CSP 与离线 `file://` 打开；未生成总结或关闭嵌入时输出 100% 纯净原样 SingleFile HTML。
+- **纯本地网页问答**：基于当前抓取页面进行多轮、多对话流式问答（支持平台联网搜索）。问答始终仅保存在本地侧栏，不随分享上传或导出。
+- **单人自托管后端**：精简 Cloudflare Worker + R2 + D1，单一管理员密码（`ADMIN_PASSWORD`）fail-closed 认证、双轨会话（Web `/app` 使用 `HttpOnly; Secure; SameSite=Strict` Cookie；扩展上传使用 Bearer Token）、`ACCOUNT_HOST` / `CONTENT_HOST` 严格双域隔离、分享内容页强制 `script-src 'none'` CSP。
 
-
-> 说明：仅使用本地网页抓取、缩略预览及直连 LLM 的摘要/问答功能时，无需登录或自建后端；只有在需要保存网页并生成在线分享链接时，才依赖 Cloudflare Worker 后端。
+> 说明：完整页面/主要内容抓取、离线导出 `.html`/`.md`、AI 摘要与网页问答均完全在本地运行，无需部署或登录后端；只有在使用「分享 → 生成链接」和「我的剪辑（`/app`）」时才需要自建 Cloudflare Worker。
 
 ## 目录结构
 
 ```text
 pagewrap/
-├── extension/        # 浏览器扩展源码（Manifest V3，支持 Chrome / Edge / Firefox）
-│   ├── manifest.json # 扩展基础清单
-│   ├── modules.json  # 脚本加载与构建清单
-│   ├── build.js      # 构建与打包脚本（输出到 extension/dist/）
-│   ├── vendor/       # 随包分发的第三方库（Readability、DOMPurify）
-│   └── test/         # 扩展单元测试
-├── worker/           # Cloudflare Worker 后端
-│   ├── src/          # 路由、认证、分享、管理后台、页面渲染与工具模块
-│   ├── schema.sql    # D1 数据库表结构
-│   ├── wrangler.toml # Cloudflare 部署配置
-│   └── test/         # Worker 单元测试与集成测试
-└── docs/             # 部署指南、API 说明与开发文档
+├── extension/              # 浏览器扩展（Manifest V3，ES Modules + esbuild）
+│   ├── manifest.json       # 扩展基础清单（Chrome / Edge / Firefox）
+│   ├── build.js            # esbuild 多入口打包与 zip 构建脚本（输出至 dist/）
+│   ├── sidepanel.html      # 侧栏主界面
+│   ├── options.html        # 设置页界面
+│   ├── src/
+│   │   ├── background.js   # 按需 SingleFile 注入、SSRF 防护跨域资源桥
+│   │   ├── content/        # 轻量主要内容脚本 + 按需 SingleFile 抓取脚本
+│   │   ├── llm/            # 本地直连 LLM 客户端（多平台/流式/结构化输出）
+│   │   ├── panel/          # 侧栏控制器与 per-tab LRU 状态隔离
+│   │   ├── options/        # 设置页逻辑
+│   │   └── shared/         # SSRF 防护、直连上传、DSD 抽屉 HTML 与 Markdown 导出
+│   ├── vendor/             # Readability (Apache-2.0) 及第三方许可说明
+│   └── test/               # ESM 单元与流程测试
+├── worker/                 # 单人自托管 Cloudflare Worker 后端
+│   ├── src/                # 路由、认证、上传与查看、/login & /app 页面、工具
+│   ├── schema.sql          # 精简三表 D1 结构（sessions、shares、login_attempts）
+│   ├── wrangler.toml       # Cloudflare 部署配置
+│   └── test/               # Worker 单元测试与集成测试
+└── docs/                   # 部署指南、Worker API 与扩展开发文档
 ```
 
 ## 加载未发布浏览器扩展
 
-目前扩展尚未上架浏览器官方商店，可从源码构建后在本地加载。
+### 1. 安装依赖并构建
 
-### 1. 构建扩展
-
-需要 Node.js 18 及以上版本（构建脚本仅使用 Node 内置模块，无需安装额外依赖）：
+需要 Node.js 18 及以上版本：
 
 ```bash
 cd extension
-node build.js
+npm install
+npm run build
 ```
 
-执行后会在 `extension/dist/` 下生成对应浏览器的目录：
+构建产物位于 `extension/dist/`：
 
 - `extension/dist/chrome/`
-- `extension/dist/firefox/`
 - `extension/dist/edge/`
+- `extension/dist/firefox/`
 
-如需打包成 zip 文件，可运行：
+如需同时打出可上传的 zip 包：
 
 ```bash
-node build.js pack
+npm run pack
 ```
 
-### 2. 在 Chrome / Edge 中加载
+### 2. 在 Chrome / Edge（114+）中加载
 
-版本要求：Chrome 114 及以上（或对应版本的 Edge 等 Chromium 内核浏览器）。
+1. 打开 `chrome://extensions/`（Edge 为 `edge://extensions/`）。
+2. 开启右上角 **开发者模式**。
+3. 点击 **加载已解压的扩展程序**，选择 `extension/dist/chrome`（Edge 选 `extension/dist/edge`）。
+4. 将扩展固定到工具栏，点击图标即可打开侧栏。
 
-1. 在地址栏打开 `chrome://extensions/`（Edge 为 `edge://extensions/`）。
-2. 开启页面右上角的 **开发者模式**。
-3. 点击左上角的 **加载已解压的扩展程序**。
-4. 选择构建生成的 `extension/dist/chrome` 目录（Edge 可选择 `extension/dist/edge`）。
-5. 加载完成后，可在工具栏扩展菜单中将「网页分享助手」固定到工具栏，点击图标即可打开侧栏。
+### 3. 在 Firefox（142+）中加载
 
-> 提示：请勿删除或移动 `extension/dist/chrome` 目录。更新代码并重新运行 `node build.js` 后，在 `chrome://extensions/` 页面点击该扩展的刷新按钮即可生效。
-
-### 3. 在 Firefox 中加载
-
-版本要求：Firefox 142 及以上。
-
-1. 在地址栏打开 `about:debugging#/runtime/this-firefox`。
-2. 点击 **临时载入附加组件…**（Load Temporary Add-on…）。
-3. 选择 `extension/dist/firefox/manifest.json` 文件（需选中 `manifest.json` 本身）。
-4. 加载完成后，点击工具栏扩展图标或使用快捷键 `Alt+Shift+W` 即可打开/关闭侧栏。
-
-> 注意：Firefox 正式版不允许直接持久化安装未签名扩展，通过 `about:debugging` 载入的扩展会在浏览器重启后移除，下次使用需重新载入。
+1. 打开 `about:debugging#/runtime/this-firefox`。
+2. 点击 **临时载入附加组件…**，选择 `extension/dist/firefox/manifest.json`。
+3. 点击工具栏图标或按 `Alt+Shift+W` 打开/关闭侧栏。
 
 ## 使用方法
 
-1. 点击浏览器工具栏中的扩展图标打开侧栏（首次使用时会显示数据使用说明）。
-2. 在 **网页抓取** 区域选择「完整页面」「主要内容」或「选中内容」抓取当前页面，完成后可在下方查看缩略预览。
-3. （可选）在设置页填写 OpenAI 兼容的 API Base URL、模型和 API Key 后，可在面板中使用 **AI 摘要** 与 **网页问答**。
-4. （可选）如需生成在线分享链接，在设置页配置分享服务器地址（多用户模式下需先注册并通过管理员审批后登录），再点击顶栏 **保存并生成链接**。链接生成后可直接打开或复制。
-
-
-### 右键菜单
-
-- 页面空白处右键 → **分享此页面**
-- 选中文字后右键 → **分享选中内容**
+1. 点击工具栏扩展图标打开侧栏（首次使用会显示数据使用说明）。
+2. 在 **网页抓取** 卡片选择「完整页面」或「主要内容」。
+3. （可选）在 **设置 → AI 提供商** 配置 OpenAI 兼容接口，即可使用 **AI 摘要** 与 **网页问答**。
+4. 点击顶栏 **分享 ▾**：
+   - **导出文件**：直接离线下载 `.html`（完整页面）或 `.md`（主要内容）。
+   - **生成链接**：上传到自建 Worker 并生成短链接（需先在设置页填写服务地址并用 `ADMIN_PASSWORD` 登录）。
 
 ## 自部署后端（Cloudflare Worker）
 
-如需搭建自己的分享服务，先在 `worker/wrangler.toml` 中将 `account_id`、自定义域名路由（`[[routes]]`、`CONTENT_HOST`、`ACCOUNT_HOST`）以及 D1 `database_id` 替换为自己的配置，再执行部署：
+先在 `worker/wrangler.toml` 中替换为自己的 `account_id`、自定义域名路由（`ACCOUNT_HOST`、`CONTENT_HOST`）和 D1 `database_id`，然后执行：
 
 ```bash
 cd worker
 npm install
 npx wrangler login
 npx wrangler r2 bucket create web-share-storage
-```
-
-- **开放模式（免登录）**：直接运行 `npx wrangler deploy` 即可，所有写接口免认证放行。
-- **多用户模式（注册审批）**：创建并初始化 D1 数据库，再设置管理员密码：
-
-```bash
 npx wrangler d1 create web-share-db
-# 将输出的 database_id 填入 worker/wrangler.toml
+# 将生成的 database_id 填入 worker/wrangler.toml
 npx wrangler d1 execute web-share-db --remote --file=schema.sql
 npx wrangler secret put ADMIN_PASSWORD
 npx wrangler deploy
 ```
 
-部署完成后，在扩展设置页的「分享服务地址」中填入你的 Worker 地址（如启用了双域名隔离，填写账户域地址）。更完整的配置说明与既有库迁移命令见 [docs/deploy.md](docs/deploy.md)。
+> 安全说明：生产环境必须配置独立的 `ACCOUNT_HOST` 与 `CONTENT_HOST`（两域严格隔离、互不跳转）；缺少 `DB` / `SHARE_BUCKET` / `ADMIN_PASSWORD` 时认证与写接口 fail-closed 返回 `503`；分享内容页强制附加 `Content-Security-Policy: script-src 'none'`。完整步骤见 [docs/deploy.md](docs/deploy.md)。
 
-> 安全建议：生产环境建议按 [docs/deploy.md](docs/deploy.md) 配置独立的账户域（`ACCOUNT_HOST`）与内容域（`CONTENT_HOST`），使分享页面与账户管理界面不同源。
+## 大小与限制
 
-## 大小与数量限制
-
-- 完整页面自包含上传上限为 **50 MB**（流式直写 R2）；非自包含 JSON 接口上限为 **5 MB**。
-- 扩展本地内嵌预算为 **48 MB**（含 base64 体积增长），单张资源源文件不超过 **25 MB**，单页最多内嵌 **100** 张图片。
-- 随分享附带的网页问答最多保留 **20** 轮。
-- 分享短链接 ID 为 12 位随机字符（去除易混淆字符）。
+- 在线分享上传上限（`POST /api/upload`）：**50 MB**（超出时前端自动拦截并引导改用「分享 → 导出文件」）。
+- 本地完整页面抓取安全上限：**100 MB**；单个内嵌资源上限：**25 MB**（单请求 15s 超时）。
+- 分享短链接 ID：12 位去除易混淆字符的随机串。
 
 ## 开发与测试
 
 ```bash
-# 扩展语法检查与测试
+# 扩展语法检查、构建与单测
 cd extension
-node build.js check
 npm install
+npm run check
+npm run build
 npm test
 
-# Worker 单元测试与本地开发
+# Worker 单测与本地开发
 cd ../worker
 npm install
-node --test test/*.test.mjs
+npm test
 npx wrangler dev
 ```
 
-更多细节可参考：
+更多文档：
 
-- [docs/deploy.md](docs/deploy.md) — 部署与域名配置说明
-- [docs/extension-dev.md](docs/extension-dev.md) — 扩展模块结构与开发说明
-- [docs/worker-api.md](docs/worker-api.md) — Worker 接口与存储结构说明
+- [docs/deploy.md](docs/deploy.md) — 部署与双域名配置指南
+- [docs/extension-dev.md](docs/extension-dev.md) — 扩展架构与开发说明
+- [docs/worker-api.md](docs/worker-api.md) — Worker API 与存储参考
+
+## 开源协议
+
+本项目基于 **GNU Affero General Public License v3.0 (AGPL-3.0)** 发布，详见 [LICENSE](LICENSE) 与 [extension/vendor/README.md](extension/vendor/README.md)。

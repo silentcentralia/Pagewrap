@@ -1,14 +1,15 @@
 {
   "manifest_version": 3,
   "name": "网页分享助手",
-  "version": "1.2.0",
-  "description": "一键抓取网页内容（包括沉浸式翻译翻译后的内容）并生成分享链接",
+  "version": "2.0.0-alpha.1",
+  "description": "一键抓取网页内容（含沉浸式翻译双语内容），支持 AI 总结、在线分享与离线导出",
   "minimum_chrome_version": "114",
   "content_security_policy": {
     "extension_pages": "script-src 'self'; object-src 'none'"
   },
   "permissions": [
     "activeTab",
+    "scripting",
     "storage",
     "clipboardWrite",
     "contextMenus",
@@ -29,16 +30,7 @@
         "<all_urls>"
       ],
       "js": [
-        "vendor/dompurify/purify.min.js",
-        "vendor/readability/Readability.js",
-        "content-runtime.js",
-        "content-domfix.js",
-        "content-anchor.js",
-        "content-extract.js",
-        "content-build.js",
-        "content-assets.js",
-        "content-capture.js",
-        "content-meta.js"
+        "content.js"
       ],
       "run_at": "document_idle"
     }
