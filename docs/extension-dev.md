@@ -26,7 +26,7 @@ v2 扩展全面迁至 **ES Modules（`extension/package.json` `"type": "module"`
   - `share-html.js` — 成品 HTML 组装：
     - `buildFullPageShareHtml`：未生成总结或 `embedSummary === false` 时返回 **100% 原样 SingleFile HTML**；否则在顶层最后一个 `</body>` 前注入脱离文档流的 **Declarative Shadow DOM（`<template shadowrootmode="open">`）右侧悬浮抽屉**（默认收起、纯 CSS checkbox + label 切换、零 `<script>` / `on*` 事件，兼容 `script-src 'none'` 与离线 `file://`）
     - `buildMainShareHtml`：主要内容在线分享清爽阅读页（轻量来源栏 + 可选内联 AI 总结卡片，无旧固定绿顶栏）
-  - `markdown-export.js` — 基于 `turndown` + `turndown-plugin-gfm` 的 Markdown 离线导出：YAML frontmatter 安全转义、可选 AI 总结（自动清理 `#ws-anc-*`/`#ws-par-*` 网页死锚点）、GFM 表格与代码块语言、相对 URL 绝对化、沉浸式翻译双语自动分行、`sanitizeDownloadFilename`
+  - `markdown-export.js` — 基于 `turndown` + `turndown-plugin-gfm` 的 Markdown 离线导出：YAML frontmatter 安全转义、可选 AI 总结（原文有正文标题时将大纲锚点重写为通用 GFM `#slug` 并转为嵌套列表防止同名标题冲突；原文无标题及所有段落/死锚点自动清理为纯文案）、GFM 表格与代码块语言、相对 URL 绝对化、沉浸式翻译双语自动分行、`sanitizeDownloadFilename`
 - `llm/` — `providers.js` / `config.js` / `prompt.js` / `http.js` / `parse.js` / `index.js`（`LLMClient` 门面）
 - `content/` — `anchor.js` / `extract.js` / `build.js` / `meta.js` / `sanitize.js`（npm `dompurify`）/ `capture.js` / `index.js` / `singlefile-frames.js` / `singlefile-capture.js`
 - `panel/` — `state.js` / `capture.js` / `share.js` / `summary.js` / `qa.js` / `shell.js` / `sidepanel.js`
